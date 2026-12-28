@@ -34,7 +34,6 @@ extern "system" {
     fn TerminateJobObject(j: H, code: u32) -> i32;
     fn SetInformationJobObject(j: H, class: i32, b: *const u64, n: u32) -> i32;
     fn SetErrorMode(m: u32) -> u32;
-    fn DeviceIoControl(h: H, code: u32, i: usize, n: u32, o: *mut u64, m: u32, got: *mut u32, ov: usize) -> i32;
     fn OpenThread(a: u32, inherit: i32, id: u32) -> H;
     fn GetThreadPriority(t: H) -> i32;
 }
@@ -46,7 +45,7 @@ fn written(dir: &str) -> Option<u64> {
     let h = unsafe { CreateFileW(wide(&format!("\\\\.\\{}", v.trim_end_matches('\\'))).as_ptr(), 0, 3, 0, 3, 0, 0) };
     if h == BAD { return None; }
     let (mut o, mut n) = ([0u64; 16], 0);
-    let ok = unsafe { DeviceIoControl(h, 0x7_0020, 0, 0, o.as_mut_ptr(), 128, &mut n, 0) } != 0;
+    let ok = unsafe { DeviceIoControl(h, 0x7_0020, std::ptr::null(), 0, o.as_mut_ptr() as *mut _, 128, &mut n, 0) } != 0;
     unsafe { CloseHandle(h); }
     if ok { Some(o[1]) } else { None }
 }
@@ -768,6 +767,20 @@ fn files(dir: &str) {
         Ok((said.join(", "), ok))
     };
     match c() { Ok((s, ok)) => { yes(ok, "a file that is mapped into memory can be deleted, cut and replaced".into()); info(format!("what Windows itself says: {s}")); } Err(e) => yes(false, format!("a file that is mapped into memory (error {e})")) }
+    // the end of a long file comes first: what nobody has written is not on the disk, and reads as zeros
+    let mut far = || -> Result<(bool, bool), i32> {
+        let h = put(&mut f, "/data/far", "begin")?;
+        f.write(h, 64 << 20, b"end")?;
+        let (mut a, mut b) = ([1u8; 5], [1u8; 3]);
+        f.read(h, 5 << 20, &mut a)?;
+        f.read(h, 64 << 20, &mut b)?;
+        let ok = a == [0; 5] && &b == b"end" && f.fstat(h)?.size == (64 << 20) + 3;
+        let sparse = unsafe { GetFileAttributesW(fs::z(&f.host("/data/far")).as_ptr()) } & 0x200 != 0;
+        f.close(h);
+        f.remove("/data/far", None)?;
+        Ok((ok, sparse))
+    };
+    match far() { Ok((ok, sparse)) => { yes(ok, "the end of a long file can be written first".into()); if !sparse { info("this disk fills holes in files with zeros, which takes long".into()); } } Err(e) => yes(false, format!("the end of a long file (error {e})")) }
     let mut d = || -> Result<(String, bool), i32> {
         f.mkdir("/data/map")?;
         f.mkdir("/data/map/dalam")?;

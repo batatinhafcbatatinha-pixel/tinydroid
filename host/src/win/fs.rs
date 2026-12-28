@@ -46,7 +46,7 @@ fn root(p: &str) -> Vec<u16> {
     let a = if a.starts_with("\\\\?\\") { a } else if let Some(r) = a.strip_prefix("\\\\") { format!("\\\\?\\UNC\\{r}") } else { format!("\\\\?\\{a}") };
     a.trim_end_matches('\\').encode_utf16().collect()
 }
-fn z(p: &[u16]) -> Vec<u16> { let mut v = p.to_vec(); v.push(0); v }
+pub fn z(p: &[u16]) -> Vec<u16> { let mut v = p.to_vec(); v.push(0); v }
 /// A path for the calls that take one with a zero at the end, however long it is
 pub fn long(p: &str) -> Vec<u16> { z(&root(p)) }
 fn ms(t: Time) -> i64 { (((t.hi as u64) << 32 | t.lo as u64) as i64 - 116_444_736_000_000_000) / 10_000 }
@@ -124,7 +124,17 @@ pub fn shift(a: &[u16], b: &[u16]) -> Result<(), u32> {
     if matches!(r, Err(1 | 50 | 87 | 120)) { done(unsafe { MoveFileExW(z(a).as_ptr(), z(b).as_ptr(), 1) }) } else { r }
 }
 /// Make a file shorter or longer.
-pub fn cut(h: H, len: u64) -> Result<(), u32> { if strict() && len < size(h) && super::mem::viewed(h) { Err(1224) } else { done(unsafe { SetFileInformationByHandle(h, 6, &len as *const _ as *const _, 8) }) } }
+/// The file is about to be there up to `to`, and nobody has written what lies between that and its end now. Linux leaves out what nobody has written. Windows
+/// fills it with zeros on the disk, all of it, before the write that comes behind it returns, unless the file is told to be one with holes: the last piece of a film
+/// that a torrent brings first took 46 seconds on a hard disk. A disk that knows no such files does what it always did.
+fn holes(h: H, to: u64) {
+    if to < HOLE || to - HOLE < size(h) { return; }
+    let mut n = 0;
+    // FSCTL_SET_SPARSE
+    unsafe { DeviceIoControl(h, 0x9_00c4, std::ptr::null(), 0, std::ptr::null_mut(), 0, &mut n, 0); }
+}
+const HOLE: u64 = 1 << 20;
+pub fn cut(h: H, len: u64) -> Result<(), u32> { holes(h, len); if strict() && len < size(h) && super::mem::viewed(h) { Err(1224) } else { done(unsafe { SetFileInformationByHandle(h, 6, &len as *const _ as *const _, 8) }) } }
 pub fn exists(p: &[u16]) -> bool { attr(p) != u32::MAX }
 /// What has the new name goes: an empty folder for a folder, or our own views of a file. True if it is worth another try.
 fn make_way(a: &[u16], b: &[u16]) -> bool {
@@ -180,6 +190,7 @@ pub fn read_at(h: H, off: u64, b: &mut [u8]) -> Result<usize, i32> {
     Ok(at)
 }
 pub fn write_at(h: H, off: u64, b: &[u8]) -> Result<usize, i32> {
+    holes(h, off);
     let mut at = 0;
     while at < b.len() {
         let part = (b.len() - at).min(crate::cold::PART);

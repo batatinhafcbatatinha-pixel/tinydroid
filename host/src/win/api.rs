@@ -48,6 +48,7 @@ extern "system" {
     pub fn GlobalMemoryStatusEx(m: *mut u64) -> i32;
     pub fn GetFileInformationByHandle(h: H, i: *mut Info) -> i32;
     pub fn SetFileInformationByHandle(h: H, class: i32, b: *const c_void, n: u32) -> i32;
+    pub fn DeviceIoControl(h: H, code: u32, i: *const c_void, n: u32, o: *mut c_void, m: u32, got: *mut u32, ov: usize) -> i32;
     pub fn GetSystemTimeAsFileTime(t: *mut Time);
     pub fn SetFileTime(h: H, made: *const Time, used: *const Time, written: *const Time) -> i32;
     pub fn GetFileAttributesW(n: *const u16) -> u32;
