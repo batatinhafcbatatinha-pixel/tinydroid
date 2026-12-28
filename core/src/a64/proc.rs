@@ -458,6 +458,7 @@ fn go(vm: &mut Vm, budget: u32, nudged: bool) -> NRes {
     // tests let everybody run only so far at a time: whoever calls native code finds it under way then
     let mut left = if end != u64::MAX { u32::MAX } else if vm.slice != 0 { vm.slice as u32 } else { budget };
     let mut turns = 0u32;
+    if super::jit::on() { super::jit::keen(); }
     c.cpu.excl = 0;
     let told = &mut unsafe { &mut *(&mut vm.ext.fw as *mut crate::fw::Fw) }.ledger;
     use crate::fw::ledger::{self, ticks};

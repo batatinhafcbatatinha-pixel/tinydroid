@@ -289,7 +289,19 @@ pub fn provide(s: Space, less: bool) {
 pub const USUAL: usize = 3 << 20;
 static mut GAME: bool = false;
 /// A game runs: its code is worth translating sooner, and there is room for more of it. Or no longer.
-pub fn game(on: bool) { unsafe { GAME = on; } if let Some(j) = jit() { j.room(on); } }
+pub fn game(on: bool) { unsafe { GAME = on; } if let Some(j) = jit() { j.room(on || KEEN.load(Relaxed)); } }
+/// So many blocks have been interpreted that this app is no ordinary one, and what is right for a game is right for it.
+static KEEN: AtomicBool = AtomicBool::new(false);
+/// A few seconds of nothing but interpreting. A server in JavaScript has so much code, each part of which runs a few hundred times, that hardly any of it
+/// ever comes often enough for an ordinary app: Node.js interpreted for two thirds of its time, and all of its translations together took a twentieth.
+const PATIENCE: u64 = 1 << 20;
+/// Has this app been interpreted for too long? To be asked now and then by somebody who runs no translated code.
+pub fn keen() {
+    if KEEN.load(Relaxed) || OWN.iter().map(|o| o.walked.load(Relaxed)).sum::<u64>() < PATIENCE { return; }
+    let Some(j) = jit() else { return };
+    let _held = lock();
+    if !KEEN.swap(true, Relaxed) && unsafe { !GAME } { j.room(true); }
+}
 /// Interpret from now on.
 pub fn off() { unsafe { ON = 1; } }
 pub fn again() { unsafe { if J.is_some() { ON = 2; } } }

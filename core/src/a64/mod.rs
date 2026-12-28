@@ -12,7 +12,7 @@ pub mod hle;
 pub mod jit;
 /// Without a translator for this machine
 #[cfg(not(target_arch = "x86_64"))]
-pub mod jit { pub fn invalidate(_: u64, _: u64) {} pub fn on() -> bool { false } pub fn held() -> usize { 0 } pub fn why() -> Option<&'static str> { None } pub fn report() -> String { "no translator for this machine".into() } }
+pub mod jit { pub fn invalidate(_: u64, _: u64) {} pub fn on() -> bool { false } pub fn keen() {} pub fn held() -> usize { 0 } pub fn why() -> Option<&'static str> { None } pub fn report() -> String { "no translator for this machine".into() } }
 pub mod jni;
 pub mod mediandk;
 pub mod ndk;

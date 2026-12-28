@@ -636,6 +636,34 @@ fn little_room_and_warming_up() { round_and_round(1, 3); }
 fn little_room_for_a_crowd() { round_and_round(4, 0); }
 #[test]
 fn little_room_for_a_crowd_that_strolls() { round_and_round(4, 5); }
+/// Whoever interprets for long gets what a game gets, also while others run translated code.
+#[test]
+fn an_app_that_interprets_for_long() {
+    let _g = start(false);
+    // others have interpreted, too
+    let before: Vec<u64> = OWN.iter().map(|o| o.walked.swap(0, Relaxed)).collect();
+    crowd(true);
+    let mut l = Lab::new();
+    l.put(&[0xf100_0421u32, 0x54ff_ffe1, HLT]); // subs x1, x1, #1; b.ne
+    let pc = l.at;
+    jit().unwrap().room(false);
+    keen();
+    assert!(!KEEN.load(Relaxed) && jit().unwrap().s.len == USUAL);
+    std::thread::scope(|s| {
+        for k in 1..4usize { s.spawn(move || {
+            i_am(k);
+            for _ in 0..200 { let mut c = Cpu::default(); (c.x[1], c.pc) = (20_000, pc); loop { match run(&mut c, 3000).0 { Stop::Budget => {} s => { assert_eq!((s, c.x[1]), (Stop::Hle(0), 0)); break } } } }
+        }); }
+        OWN[0].walked.store(PATIENCE, Relaxed);
+        keen();
+    });
+    let j = jit().unwrap();
+    assert!(KEEN.load(Relaxed) && j.s.len == j.all_of && j.often == OFTEN / 5 && j.slots == COUNTS << 4);
+    crowd(false);
+    KEEN.store(false, Relaxed);
+    j.room(false);
+    for (o, n) in OWN.iter().zip(before) { o.walked.store(n, Relaxed); }
+}
 /// Which instructions of a library are left to the interpreter? CODE=<file with the bytes of its .text>; each kind once, with how often it is there.
 ///     llvm-objcopy --dump-section .text=/tmp/text libx.so; CODE=/tmp/text cargo test --profile quick -p tinydroid-core left_over -- --ignored --nocapture
 #[test]
