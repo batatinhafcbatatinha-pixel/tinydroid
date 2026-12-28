@@ -204,7 +204,8 @@ public abstract class Am extends IActivityManager.Stub {
     private void ask(Svc s, Bind b, boolean again) throws RemoteException { if (b.asked && !again || b.conns.isEmpty()) return; b.asked = true; b.off = b.again = false; app.scheduleBindService(s, b.i, again, PROC_TOP); }
     /**
      * There is one process. A service that an app wants to have in another one (push, crash reports) works for itself there, and nobody
-     * in this one sees whether it does: it is not started. Whoever binds to it wants to talk to it, though, and gets it here.
+     * in this one sees whether it does: it is not started. Whoever binds to it wants to talk to it, though, and gets it here. So does one that
+     * is started as a foreground service: the app promises to show it, and works with what it does (a server of its own, a player, a download).
      */
     private final HashMap<ComponentName, Intent> put = new HashMap<>();
     public ComponentName startService(IApplicationThread c, Intent i, String type, boolean fg, String pkg, String feat, int user) {
@@ -212,7 +213,7 @@ public abstract class Am extends IActivityManager.Stub {
             ServiceInfo x = find(i, type);
             if (x == null) return null;
             ComponentName n = new ComponentName(x.packageName, x.name);
-            synchronized (svcs) { if (!Pm.main(x.processName) && !svcs.containsKey(n)) { Log.i("tinydroid", "service of a second process not started: " + n.flattenToShortString() + " in " + x.processName); put.put(n, new Intent(i)); return n; } }
+            synchronized (svcs) { if (!Pm.main(x.processName) && !svcs.containsKey(n)) { Log.i("tinydroid", "service of a second process " + (fg ? "runs in this one: " : "not started: ") + n.flattenToShortString() + " in " + x.processName); if (fg) put.remove(n); else { put.put(n, new Intent(i)); return n; } } }
             synchronized (svcs) {
                 Svc s = svc(x);
                 s.started = true;

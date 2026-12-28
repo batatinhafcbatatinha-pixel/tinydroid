@@ -233,7 +233,7 @@ To measure yourself, build Tinydroid and run `python3 tests/memori.py`, or `tool
 ## Limitations
 
 - One app at a time. Nothing goes on in the background: jobs and alarms run while their app is open. So does what it notifies about: a dot beside the clock says that there is something, and pulling at the status bar shows it.
-- An app has one process. A service that its manifest puts into a second one is not started; if the app binds to it, it runs in the same process.
+- An app has one process. A service that its manifest puts into a second one is not started, unless it is a foreground service; that one, and one that the app binds to, run in the same process.
 - Native code only for arm64-v8a.
 - No camera, microphone, location, sensors, Bluetooth or telephone.
 - Video: H.264 and H.265 with 8 bits. VP9, AV1 and others only if the app brings a decoder. The built-in player does not open MKV and WebM.

@@ -43,6 +43,8 @@ public class Layanan extends Service {
             // it lives on because it was started: the old answer still holds, and it hears of the next client if it wants to
             b.bind(s, "lagi", auto); heard("create", "bind lagi", "b+lagi"); s.startService(new Intent(s, Layanan.class)); heard("start 1"); s.unbindService(b); heard("unbind lagi"); a.bind(s, "lagi", auto); heard("a+lagi", "rebind lagi"); Suite.eq(a.b == b.b, true);
             Suite.eq(s.getSystemService(android.app.ActivityManager.class).getRunningServices(9).get(0).service, new ComponentName(s, Layanan.class)); s.unbindService(a); heard("unbind lagi"); Suite.eq(s.stopService(new Intent(s, Layanan.class)), true); heard("destroy"); Suite.eq(s.stopService(new Intent(s, Layanan.class)), false);
+            // one that promises to show itself runs, whatever process it asks for
+            s.startForegroundService(new Intent(s, Layanan.class)); heard("create", "start 1"); Suite.eq(s.stopService(new Intent(s, Layanan.class)), true); heard("destroy");
             s.sendBroadcast(new Intent(s, Kabar.class).putExtra("isi", "sampai")); heard("kabar sampai");
         });
     }
