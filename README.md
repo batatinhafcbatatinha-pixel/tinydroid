@@ -8,6 +8,8 @@
   <img src="https://img.shields.io/badge/Android-11%20(API%2030)-2747FF" alt="Android 11, API 30">
 </p>
 
+> This is a fork of [zhinea/tinydroid](https://github.com/zhinea/tinydroid). Here apps with a server of their own work, such as torrents in Stremio: [what is different](docs/releases/v0.11.3.md).
+
 **The same app on the same Android™ 11: 2,962 MB of RAM in Android Studio's emulator, 6 MB in Tinydroid.**
 
 Tinydroid runs Android apps without running a phone. There is no emulated computer, no kernel to boot and nothing to switch on in the BIOS. Start it, drag an APK into the window, and use the app.
@@ -28,7 +30,7 @@ It is experimental. Most of the open-source apps we tried work, some do not: see
 
 ## Get it
 
-**Windows** (64-bit, Windows 10 1803 or newer): download the ZIP from [Releases](https://github.com/zhinea/tinydroid/releases), unpack it, run `tinydroid-v<version>.exe` and drag an APK into the window. The program is not signed, so Windows may ask once whether you trust it.
+**Windows** (64-bit, Windows 10 1803 or newer): download the ZIP from [Releases](https://github.com/batatinhafcbatatinha-pixel/tinydroid/releases), unpack it, run `tinydroid-v<version>.exe` and drag an APK into the window. The program is not signed, so Windows may ask once whether you trust it.
 
 **Linux** (x86-64): unpack the `.tar.xz` from the same place or [build it](docs/building.md), then
 
