@@ -9,39 +9,35 @@ pub const SHA384: u8 = 5;
 pub const SHA512: u8 = 6;
 pub fn hash_len(k: u8) -> usize { [0, 16, 20, 28, 32, 48, 64][k as usize] }
 
-fn primes(n: usize) -> Vec<u64> { let mut v: Vec<u64> = vec![]; let mut c = 2; while v.len() < n { if v.iter().all(|p| c % p != 0) { v.push(c); } c += 1; } v }
-/// First 64 fractional bits of the k-th root of p, by integer bisection.
-fn frac_root(p: u64, k: u32) -> u64 {
-    // find floor(p^(1/k) * 2^64) with 256-bit arithmetic on u64 limbs
-    fn mul(a: &[u64], b: &[u64]) -> Vec<u64> { let mut r = vec![0u64; a.len() + b.len()]; for i in 0..a.len() { let mut c = 0u128; for j in 0..b.len() { let t = a[i] as u128 * b[j] as u128 + r[i + j] as u128 + c; r[i + j] = t as u64; c = t >> 64; } r[i + b.len()] = c as u64; } r }
-    let (mut lo, mut hi) = (0u128, (p as u128 + 1) << 64);
-    while hi - lo > 1 {
-        let m = lo + (hi - lo) / 2;
-        let x = [m as u64, (m >> 64) as u64];
-        let mut r = x.to_vec();
-        for _ in 1..k { r = mul(&r, &x); }
-        // compare with p << (64*k)
-        let top: Vec<u64> = r[k as usize..].to_vec();
-        let ge = top[1..].iter().any(|v| *v != 0) || top[0] >= p;
-        if ge { hi = m } else { lo = m }
+/// The k-th root of p, second or third: the 64 bits behind the point. The numbers of these standards are roots of the first primes. The compiler works them out, for almost every app needs a digest while it starts.
+const fn root(p: u64, k: usize) -> u64 {
+    const fn times<const N: usize, const M: usize>(a: [u64; N], b: [u64; 2]) -> [u64; M] {
+        let (mut r, mut i) = ([0; M], 0);
+        while i < N { let (mut c, mut j) = (0u128, 0); while j < 2 { let t = a[i] as u128 * b[j] as u128 + r[i + j] as u128 + c; r[i + j] = t as u64; c = t >> 64; j += 1; } r[i + 2] = c as u64; i += 1; }
+        r
     }
-    lo as u64
+    let (mut r, mut bit) = (0u128, 1u128 << 68);
+    while bit != 0 {
+        let x = [(r | bit) as u64, ((r | bit) >> 64) as u64];
+        let s: [u64; 4] = times(x, x);
+        // what of the power is before the point
+        if (if k == 2 { s[2] } else { let c: [u64; 6] = times(s, x); c[3] }) < p { r |= bit; }
+        bit >>= 1;
+    }
+    r as u64
 }
-struct Tables { k512: [u64; 80], h512: [u64; 8], h384: [u64; 8], md5: [u32; 64] }
-fn tables() -> &'static Tables {
-    static T: std::sync::OnceLock<Tables> = std::sync::OnceLock::new();
-    T.get_or_init(|| {
-        let p = primes(80);
-        let mut t = Tables { k512: [0; 80], h512: [0; 8], h384: [0; 8], md5: [0; 64] };
-        for i in 0..80 { t.k512[i] = frac_root(p[i], 3); }
-        for i in 0..8 { t.h512[i] = frac_root(p[i], 2); t.h384[i] = frac_root(p[i + 8], 2); }
-        for i in 0..64 { t.md5[i] = ((i as f64 + 1.0).sin().abs() * 4294967296.0) as u32; }
-        t
-    })
-}
+struct Roots { k512: [u64; 80], h512: [u64; 8], h384: [u64; 8] }
+static ROOTS: Roots = {
+    let (mut p, mut n, mut c) = ([2u64; 80], 1, 3);
+    while n < 80 { let mut i = 0; while i < n && c % p[i] != 0 { i += 1; } if i == n { p[n] = c; n += 1; } c += 2; }
+    let (mut t, mut i) = (Roots { k512: [0; 80], h512: [0; 8], h384: [0; 8] }, 0);
+    while i < 80 { t.k512[i] = root(p[i], 3); if i < 8 { t.h512[i] = root(p[i], 2); t.h384[i] = root(p[i + 8], 2); } i += 1; }
+    t
+};
+fn sines() -> &'static [u32; 64] { static T: std::sync::OnceLock<[u32; 64]> = std::sync::OnceLock::new(); T.get_or_init(|| std::array::from_fn(|i| ((i as f64 + 1.0).sin().abs() * 4294967296.0) as u32)) }
 impl Hash {
     pub fn new(kind: u8) -> Hash {
-        let t = tables();
+        let t = &ROOTS;
         let mut h = [0u64; 8];
         match kind {
             MD5 | SHA1 => for (i, v) in [0x67452301u64, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0].iter().enumerate() { h[i] = *v },
@@ -84,7 +80,7 @@ impl Hash {
     fn go(&mut self, b: &[u8]) {
         match self.kind {
             MD5 => {
-                let t = &tables().md5;
+                let t = sines();
                 let m: Vec<u32> = b.chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
                 let h: Vec<u32> = self.h.iter().map(|x| *x as u32).collect();
                 let (mut a, mut x, mut c, mut d) = (h[0], h[1], h[2], h[3]);
@@ -112,7 +108,7 @@ impl Hash {
                 for i in 0..5 { self.h[i] = (self.h[i] as u32).wrapping_add(h[i]) as u64; }
             }
             SHA224 | SHA256 => {
-                let t = &tables().k512;
+                let t = &ROOTS.k512;
                 let mut w = [0u32; 64];
                 for i in 0..16 { w[i] = u32::from_be_bytes(b[i * 4..i * 4 + 4].try_into().unwrap()); }
                 for i in 16..64 { let (x, y) = (w[i - 15], w[i - 2]); w[i] = (y.rotate_right(17) ^ y.rotate_right(19) ^ y >> 10).wrapping_add(w[i - 7]).wrapping_add(x.rotate_right(7) ^ x.rotate_right(18) ^ x >> 3).wrapping_add(w[i - 16]); }
@@ -127,7 +123,7 @@ impl Hash {
                 for i in 0..8 { self.h[i] = (self.h[i] as u32).wrapping_add(h[i]) as u64; }
             }
             _ => {
-                let t = &tables().k512;
+                let t = &ROOTS.k512;
                 let mut w = [0u64; 80];
                 for i in 0..16 { w[i] = u64::from_be_bytes(b[i * 8..i * 8 + 8].try_into().unwrap()); }
                 for i in 16..80 { let (x, y) = (w[i - 15], w[i - 2]); w[i] = (y.rotate_right(19) ^ y.rotate_right(61) ^ y >> 6).wrapping_add(w[i - 7]).wrapping_add(x.rotate_right(1) ^ x.rotate_right(8) ^ x >> 7).wrapping_add(w[i - 16]); }

@@ -37,8 +37,8 @@ fn give_window(w: u64) { if w != 0 { super::ndk::window_release(w); } }
 struct Key { dev: i32, src: i32, act: i32, code: i32, scan: i32, meta: i32, rep: i32, flags: i32, down: i64, time: i64 }
 enum Kind { Key(Key), Motion(Me) }
 struct Ev { id: i64, k: Kind }
-/// `out`: events that native code holds. `fd` is readable while something waits
-struct Queue { weak: u32, home: u32, fd: i32, wait: VecDeque<Box<Ev>>, out: Vec<u64>, reader: u32 }
+/// `out`: events that native code holds. `old`: the last ones that it has given back; some games go on reading them. `fd` is readable while something waits
+struct Queue { weak: u32, home: u32, fd: i32, wait: VecDeque<Box<Ev>>, out: Vec<u64>, old: VecDeque<u64>, reader: u32 }
 fn queue(h: u64) -> &'static mut Queue { unsafe { &mut *(h as usize as *mut Queue) } }
 fn ev(h: u64) -> &'static Ev { unsafe { &*(h as usize as *const Ev) } }
 fn flag(vm: &mut Vm, fd: i32, on: bool) { if let Ok(f) = vm.ext.files.get(fd) { if let FKind::Event(v) = &mut f.borrow_mut().kind { *v = on as u64; } } }
@@ -55,7 +55,9 @@ fn finish(vm: &mut Vm, h: u64, e: u64, handled: bool) {
     let q = queue(h);
     let Some(i) = q.out.iter().position(|x| *x == e) else { return };
     q.out.swap_remove(i);
-    let id = unsafe { Box::from_raw(e as usize as *mut Ev) }.id;
+    q.old.push_back(e);
+    if q.old.len() > 4 { if let Some(e) = q.old.pop_front() { drop(unsafe { Box::from_raw(e as usize as *mut Ev) }); } }
+    let id = ev(e).id;
     let w = vm.globals[q.weak as usize];
     let o = if w == 0 { 0 } else { vm.heap.r32(w, vm.heap.referent_off) };
     if o == 0 { return; }
@@ -113,14 +115,14 @@ pub fn register(n: &mut Nats) {
         give_window(x.win);
         x.win = super::ndk::window_for(vm, a.r(3));
         if x.win == 0 { return Ok(0); }
-        x.seen = super::ndk::window_size(x.win);
+        x.seen = super::ndk::window_room(x.win);
         tell(vm, a.j(1), WINDOW, &[x.win])
     });
     n.n("onSurfaceChangedNative", |vm, a| {
         if let Some(r) = resume(vm) { return r; }
         let x = act(a.j(1));
         if x.win == 0 { return Ok(0); }
-        let s = super::ndk::window_size(x.win);
+        let s = super::ndk::window_room(x.win);
         if std::mem::replace(&mut x.seen, s) == s { return Ok(0); }
         tell(vm, a.j(1), RESIZED, &[x.win])
     });
@@ -145,12 +147,12 @@ pub fn register(n: &mut Nats) {
     n.n("nativeInit", |vm, a| {
         let (weak, home) = (vm.global(a.r(0)), looper_of(vm));
         let fd = vm.ext.files.add(OpenFile { kind: FKind::Event(0), pos: 0, flags: 0, path: String::new() }) as i32;
-        Ok(crate::handle(Queue { weak, home, fd, wait: VecDeque::new(), out: vec![], reader: 0 }))
+        Ok(crate::handle(Queue { weak, home, fd, wait: VecDeque::new(), out: vec![], old: VecDeque::new(), reader: 0 }))
     });
     n.n("nativeDispose", |vm, a| {
         let q = unsafe { Box::from_raw(queue(a.j(0) as u64)) };
         for l in vm.ext.fw.loopers.iter_mut() { l.fds.retain(|f| f.fd != q.fd); }
-        for e in &q.out { unsafe { drop(Box::from_raw(*e as usize as *mut Ev)) } }
+        for e in q.out.iter().chain(&q.old) { unsafe { drop(Box::from_raw(*e as usize as *mut Ev)) } }
         let _ = vm.ext.files.close(q.fd);
         vm.drop_global(q.weak);
         Ok(0)

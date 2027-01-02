@@ -185,7 +185,8 @@ public final class Codec implements Runnable {
         boolean hit = false;
         while (decoding) try { wait(); } catch (InterruptedException e) { hit = true; }
         if (hit) Thread.currentThread().interrupt();
-        for (Out o : ready) free(o); for (Out o : shows) free(o);
+        // (a format that nobody has asked for yet has to come again, before the next buffer: a player that jumps right after its start breaks off without it)
+        for (Out o : ready) { if (o.format) dims = null; free(o); } for (Out o : shows) free(o);
         for (int i = 0; i < held.length; i++) if (held[i] != null) { free(held[i]); held[i] = null; }
         ready.clear(); shows.clear(); todo.clear(); spare.clear();
         if (ear != 0) { if (close) { Tune.stop(ear); ear = 0; mem.freeMemory(in); in = 0; dims = null; out = null; for (long[] b : bowls) mem.freeMemory(b[0]); bowls.clear(); } else Tune.restart(ear); return; }

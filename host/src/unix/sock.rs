@@ -84,7 +84,16 @@ pub fn resolvers() -> Vec<[u8; 4]> {
     let s = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
     s.lines().filter_map(|l| l.trim().strip_prefix("nameserver")).filter_map(|a| a.trim().parse::<std::net::Ipv4Addr>().ok()).map(|a| a.octets()).take(3).collect()
 }
-pub fn resolve(h: &str) -> Vec<Vec<u8>> { use std::net::ToSocketAddrs; (h, 0).to_socket_addrs().map_or(vec![], |i| i.filter_map(|a| if let std::net::IpAddr::V4(i) = a.ip() { Some(i.octets().to_vec()) } else { None }).collect()) }
+/// The addresses of a name, or the name of an address
+pub fn resolve(h: &str) -> Vec<Vec<u8>> {
+    use std::net::ToSocketAddrs;
+    if let Some(ip) = crate::net::back(h) {
+        let (a, mut b) = (addr((ip, 0)), [0u8; 256]);
+        if unsafe { libc::getnameinfo(&a as *const _ as *const _, std::mem::size_of_val(&a) as u32, b.as_mut_ptr() as *mut _, 256, std::ptr::null_mut(), 0, libc::NI_NAMEREQD) } != 0 { return vec![]; }
+        return b.split(|c| *c == 0).take(1).map(|n| n.to_vec()).collect();
+    }
+    (h, 0).to_socket_addrs().map_or(vec![], |i| i.filter_map(|a| if let std::net::IpAddr::V4(i) = a.ip() { Some(i.octets().to_vec()) } else { None }).collect())
+}
 /// The bell of the other hands (tinydroid_core::hands), if there are any: it has nothing to do with sockets
 static HANDS: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 pub fn crowd() {

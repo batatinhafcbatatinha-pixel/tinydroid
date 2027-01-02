@@ -179,6 +179,9 @@ pub struct Thread {
     pub wake_at: u64,
     pub wseq: u64,
     pub signaled: bool,
+    /// Parked for a lock of java.util.concurrent: once that is given back it goes next (`handed`). And what it was parked at the last time, only to compare: it may be gone
+    pub queued: bool,
+    pub parked: Ref,
     pub nstate: u32,
     pub saved: u32,
     pub interrupted: bool,
@@ -202,6 +205,8 @@ pub struct Thread {
     pub fresh: bool,
     /// It runs native code that computes: any hand may go on with it (hands.rs). And which one does at the moment
     pub out: bool, pub on: u8,
+    /// what it takes for its process (realm.rs)
+    pub realm: u16,
 }
 /// The scheduler looks at every thread each time, so they lie together and not wherever there was room.
 pub struct Slot(std::ptr::NonNull<Thread>);
@@ -313,6 +318,8 @@ pub trait Host {
     fn way(&mut self, _n: u32) -> String { String::new() }
     /// The device was turned: from the next picture on it is so big.
     fn turned(&mut self, _w: i32, _h: i32) {}
+    /// This app is in front from now on, with what it calls its version. `own`: somebody is still making it (android:debuggable), and its name is nobody's business.
+    fn runs(&mut self, _app: &str, _version: &str, _own: bool) {}
     /// What the memory is made of, as far as this side can tell: some words for the log
     fn parts(&self) -> String { String::new() }
     /// How many pages somebody had to come back for so far, and how long that took altogether (ns); it takes no time to ask
@@ -392,13 +399,19 @@ pub trait Host {
 
 /// A program to start: its file, its folder, arguments, environment, places in the files that have another name (two each: name, place), and archives with the folders in
 /// which their libraries are seen (two each)
-pub struct Program { pub path: String, pub cwd: String, /* in whose name: nothing for the app itself, "shell", or an app (`run-as`) */ pub who: String, pub args: Vec<String>, pub env: Vec<String>, pub names: Vec<String>, pub libs: Vec<String> }
+pub struct Program { /* its number, whose child it is, signals that are held back, and those that it does not hear */ pub me: [u64; 4], pub path: String, pub cwd: String, /* in whose name: nothing for the app itself, "shell", or an app (`run-as`) */ pub who: String, /* the terminal in front of it (Pty::describe), if there is one: then what it says comes in pieces, see `Prog::get` */ pub tty: String, /* what it has open beyond the first three: "number t" for the terminal, r to read, w to write, b for both, or another number that means the same */ pub more: Vec<String>, pub args: Vec<String>, pub env: Vec<String>, pub names: Vec<String>, pub libs: Vec<String>, /* the first piece of `adb::kin`: whoever connects at once finds the servers that are there */ pub open: String }
 /// One that runs, until it is dropped
 pub trait Prog {
     /// For its input: how much was taken, None if it reads no more
     fn put(&mut self, b: &[u8]) -> Option<usize>;
     fn shut(&mut self);
-    /// What it has written, on output 0 or errors 1; None: nothing will come any more
+    /// For one at a terminal: keys that it has asked for (1), a new size (2), a signal (3). For any: a signal for it alone (4), and a piece of `adb::kin` (7). For one with further
+    /// descriptors: what comes on one of them (16 and which one), nothing at its end. False: later
+    fn tell(&mut self, kind: u8, b: &[u8]) -> bool;
+    /// What it has written, on output 0 or errors 1; None: nothing will come any more. Output 0 has pieces, each with a word in front, its length and on top of that what it is: for the
+    /// terminal (0), its output (1), that it wants to read keys (2), new settings of the terminal (3), that it wants more input (4), that it has ended with a code while children of it go
+    /// on (5), by which signal it ends (6), a piece of `adb::kin` (7), what it writes to one of the others (16 and which one; nothing: it has closed it), and that it wants to read there (48
+    /// and which one)
     fn get(&mut self, k: usize) -> Option<Vec<u8>>;
     /// Nobody reads that any more: the program hears so when it writes there.
     fn leave(&mut self, k: usize);
@@ -430,6 +443,7 @@ pub struct Vm {
     pub lays: std::cell::UnsafeCell<[Laid; LAYS]>,
     pub arrays: Map<ClassId, ClassId>, // the class of arrays of a class
     pub loaders: Vec<Loader>,
+    pub realms: crate::realm::Realms,
     pub nats: Nats,
     pub k: Known,
     pub array_ifs: [ClassId; 2],
@@ -511,7 +525,7 @@ impl Vm {
         let mut vm = Box::new(Vm {
             heap: Heap::new(), host, dexes: vec![], boot_dexes: vec![], indexes: vec![], facts: Default::default(), classes: Arena::new(), mirrors: Arena::steady(4096), class_map: ClassMap::new(), no_file: Set::default(),
             aliases: Map::default(), words: Words::new(), slots: Slots::new(), loading: vec![], nloaded: 0, methods: Arena::new(), sigs: Hashes::new(), made: Arena::new(), listed: vec![], walk: Default::default(), lays: Default::default(), arrays: Map::default(),
-            loaders: vec![Loader { obj: 0 }], nats: Nats::default(), k: Known::default(), array_ifs: [NONE; 2], initing: vec![],
+            loaders: vec![Loader { obj: 0 }], realms: Default::default(), nats: Nats::default(), k: Known::default(), array_ifs: [NONE; 2], initing: vec![],
             finalize_sig: Vm::sig_of("finalize", "()V"),
             isa_cache: vec![(NONE, NONE, false); ISA].into(), imt: vec![(NONE, NONE, NONE); 8192].into(), answers: crate::answers::Answers::new(), near: crate::near::Near::new(),
             threads: vec![None], room: vec![], cur: std::ptr::null_mut(), next_seq: 1, vnow: 0, hnow: 0, next: 0, hints: 0, fr: Default::default(), steady: false, due: u64::MAX, last: 0, slice: 0, load: (0, 0), bursts: (0, 0, 0), calm: 0, main_tid: 1, monitors: Map::default(),
@@ -525,7 +539,7 @@ impl Vm {
     #[inline(always)]
     pub fn t(&self) -> &'static mut Thread { let t = unsafe { &mut *self.cur }; t.fresh = true; t }
     pub fn log(&mut self, prio: i32, tag: &str, msg: &str) {
-        if self.ext.adb.is_some() { let (ms, tid) = (self.host.wall_ms(), if self.cur.is_null() || self.t().id == self.main_tid { 4321 } else { self.t().id }); self.ext.adb.as_mut().unwrap().log.add(ms, tid, prio, tag, msg); }
+        if self.ext.adb.is_some() { let (ms, tid) = (self.host.wall_ms(), if self.cur.is_null() || self.t().id == self.main_tid { crate::a64::child::first() } else { self.t().id }); self.ext.adb.as_mut().unwrap().log.add(ms, tid, prio, tag, msg); }
         self.host.log(prio, tag, msg)
     }
 
@@ -933,7 +947,7 @@ impl Vm {
             if t.wait == Wait::Monitor(r) { t.wait = Wait::None; if best == 0 || strict && t.vrt < least { (best, least) = (t.id, t.vrt); } if t.id == self.main_tid { main = true; } }
             if t.wait == Wait::Cond(r) { waiters = true; }
         }
-        if self.next == 0 { self.next = best; }
+        if best != 0 { self.handed(best); }
         if main { self.woke(self.main_tid); }
         if !waiters {
             self.monitors.remove(&r);
@@ -980,7 +994,8 @@ impl Vm {
 
     // ---- threads ----
     pub fn new_thread(&mut self, name: &str) -> u32 {
-        let id = match (1..self.threads.len()).find(|&i| self.threads[i].is_none()) {
+        // (the number of a process that is over stays its own: others may still know it by that)
+        let id = match (1..self.threads.len()).find(|&i| self.threads[i].is_none() && !self.realms.all.iter().any(|r| r.pid as usize == i)) {
             Some(i) => i,
             None => { self.threads.push(None); self.threads.len() - 1 }
         } as u32;
@@ -988,8 +1003,8 @@ impl Vm {
         let t = self.room.pop().unwrap();
         unsafe { t.write(Thread {
             dying: false, id, peer: 0, stack: alloc_words(STACK0), cap: STACK0, fp: 0, sp: HDR, ret: 0, ret_ref: false, exc: 0,
-            held: false, wait: Wait::None, wake_at: u64::MAX, wseq: 0, signaled: false, nstate: 0, saved: 0, interrupted: false, permit: false,
-            dead: false, nice: 0, vrt: 0, far: 0, slept: true, name: name.to_string(), insns: 0, ns: 0, result: None, host: false, fresh: true, out: false, on: 0,
+            held: false, wait: Wait::None, wake_at: u64::MAX, wseq: 0, signaled: false, queued: false, parked: 0, nstate: 0, saved: 0, interrupted: false, permit: false,
+            dead: false, nice: 0, vrt: 0, far: 0, slept: true, name: name.to_string(), insns: 0, ns: 0, result: None, host: false, fresh: true, out: false, on: 0, realm: 0,
         }) }
         let t = Slot(t);
         *t.w(F_FLAGS) = FK_BASE;
@@ -1061,7 +1076,7 @@ impl Vm {
             // pick who had the least time for its weight, as Linux does
             let mut pick = 0;
             let (mut next, mut calm) = (u64::MAX, u64::MAX);
-            let hint = std::mem::take(&mut self.next);
+            let hint = match std::mem::take(&mut self.next) { 0 => std::mem::take(&mut self.fr.then), n => n };
             // threads that are out are for the other hands; if all of those are busy and there is nothing else to do, one of them comes in
             let many = crate::hands::many() && !crate::hands::over(self, now);
             let (mut spare, mut low, mut late) = (0, u64::MAX, u64::MAX);
@@ -1070,9 +1085,10 @@ impl Vm {
             // (whoever was to have the next turn has it after that)
             if strict && front == 0 && self.tidy(now) { self.gc(false); if self.next == 0 { self.next = hint; } now = self.host.now(); continue; }
             let (mut loud, mut noisy, mut soon) = (0, u64::MAX, u64::MAX);
+            let (lead, ahead, rest) = if std::mem::take(&mut self.fr.give) { (0, false, 0) } else { self.lead(front) };
             // a few in a row at most: two threads that keep waking each other are not alone
-            if hint != 0 && front == 0 && self.hints < 6 && self.threads.get(hint as usize).map_or(false, |t| t.as_ref().map_or(false, |t| !t.dead && !t.held && !t.out && t.on == 0 && t.wait == Wait::None)) { pick = hint; self.hints += 1; } else {
-                self.hints = 0;
+            if hint != 0 && lead == 0 && front == 0 && self.hints < 6 && self.threads.get(hint as usize).map_or(false, |t| t.as_ref().map_or(false, |t| !t.dead && !t.held && !t.out && t.on == 0 && t.wait == Wait::None)) { pick = hint; self.hints += 1; } else {
+                if lead == 0 { self.hints = 0; }
                 let mut least = u64::MAX;
                 for (i, t) in self.threads.iter_mut().enumerate() {
                     let t = match t { Some(t) if !t.dead && !t.held => t, _ => continue };
@@ -1090,9 +1106,11 @@ impl Vm {
                     if strict && t.nice <= crate::front::LOUD && t.vrt < noisy { (loud, noisy) = (i as u32, t.vrt); }
                     if t.vrt < least && i as u32 != front { least = t.vrt; pick = i as u32; }
                 }
+                if lead != 0 { pick = lead; if self.fr.then == 0 { self.fr.then = hint; } }
                 let other = pick;
-                if strict { pick = self.first(loud, front, pick, now); }
-                if pick != 0 && pick == other { self.vnow = self.vnow.max(least); }
+                if strict && !ahead { pick = self.first(loud, front, pick, now); }
+                if lead != 0 && pick == lead { soon = soon.min(now + rest); }
+                if lead == 0 && pick != 0 && pick == other { self.vnow = self.vnow.max(least); }
             }
             if many && pick == 0 {
                 if crate::hands::idle() { crate::hands::mind(late); } else { next = next.min(late); }
@@ -1133,6 +1151,8 @@ impl Vm {
             }
             let t = self.thread(pick);
             self.cur = t;
+            if t.realm != self.realms.now { self.enter(t.realm); }
+            self.ext.files.realm = t.realm;
             self.since = now;
             if pick == self.main_tid { let l = std::mem::take(&mut self.last); let n = &self.threads; self.ext.fw.held.went(now, || n.get(l as usize).and_then(|t| t.as_ref()).map_or(String::new(), |t| t.name.clone())); } else {
                 self.last = pick;
@@ -1140,10 +1160,12 @@ impl Vm {
             }
             self.room(strict && pick == front, now);
             if strict { self.limit(pick, front, now, soon); } else { self.due = u64::MAX; }
+            self.leads(pick, pick == lead, front);
             let gc = self.heap.gc_ns;
             crate::interp::run(self, t, if self.slice != 0 { self.slice } else if pick == self.main_tid || pick == front { 60_000 } else { 20_000 });
             self.serve(t);
-            if t.dead && !t.host { self.free_thread(pick); }
+            self.fr.turn = 0;
+            if t.realm != 0 && crate::realm::after(self, t) {} else if t.dead && !t.host { self.free_thread(pick); }
             if self.heap.gc_request { self.collect(pick); }
             self.gc_between();
             let before = std::mem::replace(&mut now, self.host.now());
@@ -1189,7 +1211,8 @@ impl Vm {
         let x = self.mth(m);
         let k = self.cls(x.class);
         let mut s = format!("{}.{}", k.name(), String::from_utf8_lossy(self.mname(m)));
-        if x.code != 0 { s.push_str(&format!(":{}", self.dex(k.dex()).line_for(x.code, pc))); } else { s.push_str(" (native)"); }
+        // (the methods of a proxy have code of ours in no file)
+        if x.code != 0 && k.dex() != NONE { s.push_str(&format!(":{}", self.dex(x.dex as u32).line_for(x.code, pc))); } else if x.code == 0 { s.push_str(" (native)"); }
         s
     }
     pub fn backtrace_lines(&self, bt: Ref) -> Vec<String> {
@@ -1446,6 +1469,7 @@ impl Vm {
     }
     pub(crate) fn few_roots(&mut self, f: &mut dyn FnMut(&mut Ref)) {
         for l in self.loaders.iter_mut() { if l.obj != 0 { f(&mut l.obj) } }
+        self.realms.roots(f);
         f(&mut self.k.main_group);
         f(&mut self.k.sys_group);
         f(&mut self.pending_refs);
@@ -1649,8 +1673,8 @@ impl Vm {
     pub fn hurry(&mut self, nice: i32) { let t = self.t(); if t.nice > nice { t.nice = nice; } }
     /// Thread behind the number that apps see.
     /// The number of this thread, as Linux would say it, the same for Java and native code: that of the main thread is the number of the process
-    pub fn tid(&self) -> u32 { let i = self.t().id; if i == self.main_tid { 4321 } else { i } }
-    pub fn by_tid(&mut self, tid: i32) -> Option<&mut Thread> { let i = if tid == 0 { self.t().id } else if tid == 4321 { self.main_tid } else { tid as u32 }; self.threads.get_mut(i as usize).and_then(|t| t.as_deref_mut()) }
+    pub fn tid(&self) -> u32 { let i = self.t().id; if i == self.main_tid { crate::a64::child::first() } else { i } }
+    pub fn by_tid(&mut self, tid: i32) -> Option<&mut Thread> { let i = if tid == 0 { self.t().id } else if tid == crate::a64::child::first() as i32 { self.main_tid } else { tid as u32 }; self.threads.get_mut(i as usize).and_then(|t| t.as_deref_mut()) }
     /// Where the memory of the runtime itself goes.
     /// Live objects by class, biggest first.
     pub fn histogram(&mut self, n: usize) -> String {

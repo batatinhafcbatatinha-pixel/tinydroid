@@ -53,7 +53,7 @@ final class Sync {
     private final ArrayList<Every> every = new ArrayList<>();
     private final ArrayList<Op> ops = new ArrayList<>();
     private final RemoteCallbackList<ISyncStatusObserver> heard = new RemoteCallbackList<>();
-    private final Handler h = new Handler(Looper.getMainLooper());
+    private final Handler h = new Handler(Boot.looper);
     private boolean master = !OFF.exists();
     private long last;
     private static long now() { return System.currentTimeMillis(); }

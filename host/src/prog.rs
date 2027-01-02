@@ -22,8 +22,9 @@ const PART: usize = 16 << 10;
 /// Bytes on their way between the app and a thread that only copies. On Windows such a thread may not look into the program's heap, where pages can be away or half
 /// filled (win/heap.rs): so this lies elsewhere, and nobody who copies needs memory.
 struct Pipe { s: Mutex<Ring>, c: Condvar, held: AtomicU32 }
-/// `end`: nothing more comes, or nobody wants more; `gone`: whoever had the program has left it
-struct Ring { at: usize, n: usize, end: bool, gone: bool, b: [u8; FULL] }
+/// `end`: nothing more comes, or nobody wants more; `gone`: whoever had the program has left it; `side`: pieces for one at a terminal, which go first
+struct Ring { at: usize, n: usize, end: bool, gone: bool, b: [u8; FULL], side: [u8; PART], m: usize }
+const _: () = assert!(tinydroid_core::adb::kin::PIECE + 9 <= PART);
 impl Ring {
     /// As much as there is room for
     fn put(&mut self, b: &[u8]) -> usize {
@@ -66,17 +67,23 @@ struct Running { child: Child, to: End, from: [End; 2] }
 fn text(b: &mut Vec<u8>, l: &[String]) { b.extend((l.len() as u32).to_le_bytes()); for s in l { b.extend((s.len() as u32).to_le_bytes()); b.extend(s.as_bytes()); } }
 /// What the app writes goes to the program, in pieces
 fn feed((to, mut i): (End, ChildStdin)) {
-    let mut b = [0u8; 4 + PART];
-    loop {
-        let (n, end) = { let mut s = to.s.lock().unwrap(); while s.n == 0 && !s.end { s = to.c.wait(s).unwrap(); } let n = s.get(&mut b[4..]); (n, s.end && s.n == 0) };
-        sock::stir();
-        b[..4].copy_from_slice(&(n as u32).to_le_bytes());
-        if n > 0 && i.write_all(&b[..4 + n]).and_then(|_| i.flush()).is_err() { to.end(); return; }
-        if end { let _ = i.write_all(&[0; 4]).and_then(|_| i.flush()); break; }
-    }
+    let (mut b, mut over) = ([0u8; 4 + PART], false);
     // the pipe stays open for as long as somebody has this program
-    let mut s = to.s.lock().unwrap();
-    while !s.gone { s = to.c.wait(s).unwrap(); }
+    loop {
+        let (n, side, end) = {
+            let mut s = to.s.lock().unwrap();
+            while s.n == 0 && s.m == 0 && !s.gone && (over || !s.end) { s = to.c.wait(s).unwrap(); }
+            if s.gone { return; }
+            let m = std::mem::take(&mut s.m);
+            if m > 0 { b[..m].copy_from_slice(&s.side[..m]); }
+            let n = if m > 0 { m } else { s.get(&mut b[4..]) };
+            (n, m > 0, s.end && s.n == 0 && !over)
+        };
+        sock::stir();
+        let n = if side { n } else { b[..4].copy_from_slice(&(n as u32).to_le_bytes()); if n > 0 { 4 + n } else { 0 } };
+        if n > 0 && i.write_all(&b[..n]).and_then(|_| i.flush()).is_err() { to.end(); return; }
+        if end && !side { over = true; let _ = i.write_all(&[0; 4]).and_then(|_| i.flush()); }
+    }
 }
 /// What the program writes comes back.
 fn fetch<R: Read>((p, mut f): (End, R)) {
@@ -101,7 +108,7 @@ pub fn start(p: &Program) -> Result<Box<dyn Prog>, i32> {
     let me = std::env::current_exe().map_err(|_| 2)?;
     sock::door();
     let mut b = vec![0; 4];
-    for l in [&vec![p.path.clone(), p.cwd.clone(), p.who.clone()], &p.args, &p.env, &p.names, &p.libs, &LENT.lock().unwrap()] { text(&mut b, l); }
+    for l in [&vec![p.path.clone(), p.cwd.clone(), p.who.clone(), p.tty.clone(), p.me.map(|x| x.to_string()).join(" "), p.open.clone()], &p.more, &p.args, &p.env, &p.names, &p.libs, &LENT.lock().unwrap()] { text(&mut b, l); }
     let n = b.len() as u32 - 4;
     b[..4].copy_from_slice(&n.to_le_bytes());
     let (to, from) = (End::new()?, [End::new()?, End::new()?]);
@@ -123,6 +130,16 @@ pub fn start(p: &Program) -> Result<Box<dyn Prog>, i32> {
 impl Prog for Running {
     fn put(&mut self, b: &[u8]) -> Option<usize> { let mut s = self.to.s.lock().unwrap(); if s.end { return None; } let n = s.put(b); self.to.c.notify_all(); Some(n) }
     fn shut(&mut self) { self.to.end(); }
+    fn tell(&mut self, kind: u8, b: &[u8]) -> bool {
+        let mut s = self.to.s.lock().unwrap();
+        let (at, n) = (s.m, 4 + b.len());
+        if at + n > s.side.len() { return false; }
+        s.side[at..at + 4].copy_from_slice(&((kind as u32) << 24 | b.len() as u32).to_le_bytes());
+        s.side[at + 4..at + n].copy_from_slice(b);
+        s.m += n;
+        self.to.c.notify_all();
+        true
+    }
     fn get(&mut self, k: usize) -> Option<Vec<u8>> { let p = &self.from[k]; let mut s = p.s.lock().unwrap(); if s.n == 0 && s.end { return None; } let v = s.all(); p.c.notify_all(); Some(v) }
     fn leave(&mut self, k: usize) { self.from[k].end(); }
     fn code(&mut self) -> Option<i32> {
@@ -143,24 +160,29 @@ fn told(r: &mut impl Read) -> Option<(Program, Vec<String>)> {
     let mut b = &b[..];
     let mut list = || -> Option<Vec<String>> { (0..number(&mut b)?).map(|_| { let n = number(&mut b)?; piece(&mut b, n).map(|v| String::from_utf8_lossy(&v).into_owned()) }).collect() };
     let mut first = list()?.into_iter();
-    Some((Program { path: first.next()?, cwd: first.next()?, who: first.next()?, args: list()?, env: list()?, names: list()?, libs: list()? }, list()?))
+    Some((Program { path: first.next()?, cwd: first.next()?, who: first.next()?, tty: first.next()?, me: first.next()?.split(' ').map(|x| x.parse().ok()).collect::<Option<Vec<u64>>>()?.try_into().ok()?, open: first.next()?, more: list()?, args: list()?, env: list()?, names: list()?, libs: list()? }, list()?))
 }
 /// Be the program: does not come back.
 pub fn be(m: impl FnOnce(&[String]) -> Result<tinydroid_core::machine::Machine, String>) -> Result<(), String> {
-    use tinydroid_core::vfs::{FKind, OpenFile};
+    use tinydroid_core::{a64::child, vfs::{FKind, Far, OpenFile}};
     use std::{cell::RefCell, rc::Rc};
     let mut r = std::io::stdin();
     let (p, lent) = told(&mut r).ok_or("nobody says what to run")?;
     let mut m = m(&lent)?;
     *LENT.lock().unwrap() = lent;
     sock::door();
+    // as on Linux: whoever writes more than that waits for a reader, and hears if there is none
+    tinydroid_core::vfs::FULL.store(FULL, Ordering::Relaxed);
     let input = End::new().map_err(|_| "no memory")?;
     // (nothing is packed in this process, so this one may use the heap)
+    static TOLD: Mutex<VecDeque<(u8, Vec<u8>)>> = Mutex::new(VecDeque::new());
     fn hear(i: End) {
         let mut r = std::io::stdin();
         loop {
-            match number(&mut r).and_then(|n| if n == 0 { Some(vec![]) } else { piece(&mut r, n) }) {
+            let Some(n) = number(&mut r) else { std::process::exit(137) };
+            match if n == 0 { Some(vec![]) } else { piece(&mut r, n & 0xff_ffff) } {
                 None => std::process::exit(137),
+                Some(b) if n >> 24 != 0 => { TOLD.lock().unwrap().push_back(((n >> 24) as u8, b)); sock::stir(); }
                 Some(b) if b.is_empty() => { i.end(); sock::stir(); }
                 Some(b) => { let mut b = &b[..]; while !b.is_empty() { let mut s = i.s.lock().unwrap(); while s.n == FULL { s = i.c.wait(s).unwrap(); } b = &b[s.put(b)..]; drop(s); sock::stir(); } }
             }
@@ -171,12 +193,46 @@ pub fn be(m: impl FnOnce(&[String]) -> Result<tinydroid_core::machine::Machine, 
     if !page::lone(hear, input.clone()) { return Err("no thread".into()); }
     let q: [Rc<RefCell<VecDeque<u8>>>; 3] = Default::default();
     for (k, q) in q.iter().enumerate() { let q = Some(q.clone()); m.vm.ext.files.fds[k] = Some(Rc::new(RefCell::new(OpenFile { kind: if k == 0 { FKind::Chan(q, None) } else { FKind::Chan(None, q) }, pos: 0, flags: (k > 0) as i32, path: String::new() }))); }
+    let tty = tinydroid_core::pty::Pty::over_there(&p.tty);
+    if let Some((on, t)) = &tty {
+        m.vm.ext.files.terminal(t);
+        for k in 0..3 { if on >> k & 1 != 0 { m.vm.ext.files.fds[k] = Some(Rc::new(RefCell::new(OpenFile { kind: FKind::Pty(tinydroid_core::pty::End::new(t, false)), pos: 0, flags: 2, path: "/dev/pts/0".into() }))); } }
+    }
+    let far = |kind: u8, q: &Rc<RefCell<VecDeque<u8>>>| Far { kind, q: q.clone(), want: Default::default(), asked: false };
+    m.vm.ext.files.far.push(far(4, &q[0]));
+    // what it has open beyond the first three, to write
+    let mut more: Vec<(u8, Rc<RefCell<VecDeque<u8>>>)> = vec![];
+    for (i, s) in p.more.iter().enumerate() {
+        let Some((n, k)) = s.split_once(' ').and_then(|(n, k)| Some((n.parse::<usize>().ok()?, k))) else { continue };
+        let q: Rc<RefCell<VecDeque<u8>>> = Default::default();
+        let l = &mut m.vm.ext.files;
+        let new = |kind, flags| Some(Rc::new(RefCell::new(OpenFile { kind, pos: 0, flags, path: String::new() })));
+        let f = match (k, &tty) {
+            ("t", Some((_, t))) => new(FKind::Pty(tinydroid_core::pty::End::new(t, false)), 2),
+            ("r", _) => { l.far.push(far(48 + i as u8, &q)); new(FKind::Chan(Some(q), None), 0) }
+            ("w", _) => { more.push((i as u8, q.clone())); new(FKind::Chan(None, Some(q)), 1) }
+            // both ways
+            ("b", _) => { let w: Rc<RefCell<VecDeque<u8>>> = Default::default(); l.far.push(far(48 + i as u8, &q)); more.push((i as u8, w.clone())); new(FKind::Chan(Some(q), Some(w)), 2) }
+            _ => k.parse::<usize>().ok().and_then(|k| l.fds.get(k).cloned().flatten()),
+        };
+        if l.fds.len() <= n { l.fds.resize_with(n + 1, || None); }
+        l.fds[n] = f;
+    }
+    // everything has pieces, see `Prog::get`
+    let say = |kind: u8, b: &[u8]| { let mut w = std::io::stdout().lock(); w.write_all(&((kind as u32) << 24 | b.len() as u32).to_le_bytes()).and_then(|_| w.write_all(b)).and_then(|_| w.flush()) };
+    let (mut asked, mut left) = (false, false);
+    // (its input belongs to the program alone, or nobody could see its end)
     let [i, o, e] = q;
-    let (mut i, mut out) = (Some(i), [Some(o), Some(e)]);
+    drop(i);
+    let mut out = [Some(o), Some(e)];
     for n in p.names.chunks(2) { m.vm.ext.files.fs.name(&n[0], &n[1]); }
     for l in p.libs.chunks(2) { tinydroid_core::fw::os::show(&mut m.vm, &l[0], &l[1]); }
     // it sees what a program of that user sees
     if !p.who.is_empty() { let w = &m.vm.ext.files.watch; w.shell.set(true); if p.who == "shell" { m.vm.ext.app_uid = tinydroid_core::adb::SHELL as _; } else { *w.user.borrow_mut() = Some(p.who.clone()); } }
+    // servers of the device are there for all of its processes. (Who takes any free port gets another one here than in the app)
+    let mut kin = tinydroid_core::adb::kin::Kin::default();
+    m.vm.ext.files.port = (p.me[0] % 28_000) as u16;
+    kin.hear(&mut m.vm.ext.files, p.open.as_bytes());
     tinydroid_core::a64::proc::program(&mut m.vm, &p)?;
     loop {
         let d = m.step(20_000_000);
@@ -185,17 +241,57 @@ pub fn be(m: impl FnOnce(&[String]) -> Result<tinydroid_core::machine::Machine, 
         if std::os::unix::process::parent_id() != parent { std::process::exit(137); }
         m.events();
         let mut moved = false;
+        let mut told = std::mem::take(&mut *TOLD.lock().unwrap());
+        // (5: nobody reads what it says)
+        told.retain(|(kind, b)| match kind { 4 => { b.iter().for_each(|s| child::heard(&mut m.vm, *s as u32)); false } 5 => { (out[0], moved) = (None, true); false } 7 => { kin.hear(&mut m.vm.ext.files, b); moved = true; false } _ => true });
+        // (this goes first: what it says next may be that it listens)
+        while let Some(b) = kin.say(&mut m.vm.ext.files, false) { moved = true; let _ = say(7, &b); }
+        let l = &mut m.vm.ext.files.far;
+        // (nothing: that was all)
+        let mut got = |l: &mut Vec<Far>, kind: u8, b: &[u8]| { moved = true; if let Some(i) = l.iter().position(|x| x.kind == kind) { if b.is_empty() { l.remove(i); } else { l[i].q.borrow_mut().extend(b); (l[i].want, l[i].asked) = (Default::default(), false); } } };
+        told.retain(|(kind, b)| if *kind < 16 { true } else { got(l, *kind + 32, b); false });
+        { let mut s = input.s.lock().unwrap(); if s.n > 0 { got(l, 4, &s.all()); input.c.notify_all(); } if s.end && s.n == 0 && l.iter().any(|x| x.kind == 4) { got(l, 4, &[]); } }
+        // (what the program itself has closed nobody fetches any more)
+        l.retain_mut(|x| { if x.want.get() && !x.asked { x.asked = true; let _ = say(x.kind, &[]); } Rc::strong_count(&x.q) > 1 });
+        more.retain_mut(|(i, q)| {
+            let open = Rc::strong_count(q) > 1;
+            let b: Vec<u8> = q.borrow_mut().drain(..).collect();
+            if !b.is_empty() { moved = true; let _ = b.chunks(1 << 20).try_for_each(|b| say(16 + *i, b)); }
+            if !open { let _ = say(16 + *i, &[]); }
+            open
+        });
+        if let Some((_, t)) = &tty {
+            for (kind, b) in told {
+                moved = true;
+                match (kind, &b[..]) {
+                    (1, b) => { asked = false; t.feed(b); }
+                    (2, b) if b.len() == 8 => { t.size.set([0, 2, 4, 6].map(|k| u16::from_le_bytes([b[k], b[k + 1]]))); child::strike(&mut m.vm, t, 28); }
+                    (3, [s, ..]) => { tinydroid_core::adb::exec::strike(&mut m.vm, t, *s); child::strike(&mut m.vm, t, *s); }
+                    _ => {}
+                }
+            }
+            let b: Vec<u8> = t.out.q.borrow_mut().drain(..).collect();
+            if !b.is_empty() { moved = true; let _ = b.chunks(1 << 20).try_for_each(|b| say(0, b)); }
+            if t.changed.take() { let _ = say(3, &t.settings()); }
+            if t.want.take() && !asked && t.inp.q.borrow().is_empty() { asked = true; let _ = say(2, &[]); }
+        }
         for (k, o) in out.iter_mut().enumerate() {
             let b: Vec<u8> = match o { Some(q) if !q.borrow().is_empty() => q.borrow_mut().drain(..).collect(), _ => continue };
             moved = true;
-            let ok = if k == 0 { let mut w = std::io::stdout().lock(); w.write_all(&b).and_then(|_| w.flush()) } else { std::io::stderr().lock().write_all(&b) }.is_ok();
+            let ok = if k == 0 { b.chunks(1 << 20).try_for_each(|b| say(1, b)) } else { std::io::stderr().lock().write_all(&b) }.is_ok();
             if !ok { *o = None; }
         }
-        if let Some(q) = &i { let mut s = input.s.lock().unwrap(); /* what the program does not read stays outside: whoever writes has to wait then */ if s.n > 0 && q.borrow().len() < FULL { q.borrow_mut().extend(s.all()); input.c.notify_all(); moved = true; } if s.end && s.n == 0 { drop(s); i = None; moved = true; } }
         if moved { m.vm.ext.files.stirred = true; if m.vm.exit_code.is_none() { continue; } }
-        if let Some(c) = m.vm.exit_code { let _ = std::io::stdout().flush(); std::process::exit(c & 255); }
-        if !tinydroid_core::a64::proc::lives(&mut m.vm) { std::process::exit(134); }
-        if d > 0 { sock::rest(d.min(1_000_000_000)); }
+        // (by a signal: that is more than its code says)
+        let mut end = |m: &mut tinydroid_core::machine::Machine, fell: i32, c: i32| { while let Some(b) = kin.say(&mut m.vm.ext.files, true) { let _ = say(7, &b); } if fell != 0 { let _ = say(6, &[fell as u8]); } let _ = std::io::stdout().flush(); std::process::exit(c & 255) };
+        let fell = m.vm.proc().fell;
+        if let Some(c) = m.vm.exit_code { end(&mut m, fell, c); }
+        if !tinydroid_core::a64::proc::lives(&mut m.vm) { let f = match m.vm.proc().fell { 0 => 6, f => f }; end(&mut m, f, 128 + f); }
+        // the program itself is over, and children of it go on
+        if let Some(c) = m.vm.proc().code.filter(|_| !left) { left = true; let _ = say(5, &c.to_le_bytes()); }
+        if let Some(c) = child::over(&mut m.vm) { let f = m.vm.proc().fell; end(&mut m, f, c); }
+        if child::shift(&mut m.vm) { continue; }
+        if d > 0 { sock::rest(d.min(child::next(&mut m.vm)).min(1_000_000_000)); }
     }
 }
 

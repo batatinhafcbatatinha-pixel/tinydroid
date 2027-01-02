@@ -36,7 +36,7 @@ public class Browse extends Activity {
     protected ListView list;
     TextView none;
     final Adapter rows = new Adapter();
-    final Handler h = new Handler(Looper.getMainLooper());
+    final Handler h = new Handler(Boot.looper);
     public int dp(float v) { return Math.round(v * getResources().getDisplayMetrics().density); }
 
     // ---- what the picker and the file manager do differently ----

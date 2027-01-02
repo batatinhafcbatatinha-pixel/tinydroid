@@ -8,7 +8,7 @@ use crate::gl::api::{self, A as Args};
 use crate::gl::parse::Dim;
 use crate::gl::show::Frame;
 use crate::gl::tex::{Level, Planes, F};
-use crate::gl::{host, surf, Context, Shown, Store, Surface, SurfaceRc};
+use crate::gl::{host, surf, Common, ATTRS, Context, Shown, Store, Surface, SurfaceRc};
 use crate::heap::Ref;
 use crate::natives::lang::err;
 use crate::vm::*;
@@ -19,15 +19,15 @@ use std::rc::Rc;
 
 /// What `eglCreateWindowSurface` and others gave out. `nat`: the native window with a size of its own
 pub struct Sf { pub rc: SurfaceRc, pub win: Option<SurfRc>, pub nat: crate::a64::ndk::Held, cfg: u32, /* not before this moment the next frame */ at: u64, tries: u32, tex: u32, /* the time that belongs to the next frame, if the app has said it */ pub stamp: Option<i64> }
-/// What an image of EGL is made of: a texture, by its name, or a picture from elsewhere
+/// What an image of EGL is made of: a texture of our own renderer, one on the graphics card, or a picture from elsewhere
 #[derive(Clone)]
-pub enum Image { Tex(u32), Hard(Rc<super::hard::Hard>) }
+pub enum Image { Tex(Rc<Common>), Card(host::Of), Hard(Rc<super::hard::Hard>) }
 #[derive(Clone, Copy, Default)]
 pub struct Cur { pub ctx: u64, pub draw: u64, pub read: u64 }
 #[derive(Default)]
 pub struct Egl {
     pub ctxs: HashMap<u64, Box<Context>>, pub surfs: HashMap<u64, Sf>, pub cur: HashMap<u32, Cur>, errs: HashMap<u32, u32>, next: u64, told: u64, hot: Option<(u32, *mut Context)>, gone: Vec<u64>,
-    plans: Map<u32, Rc<Plan>>, /* texture of a SurfaceTexture, by the number of its surface */ pub tex: HashMap<u64, u32>, /* number and time of the picture in it */ pub shot: HashMap<u64, (u32, u64)>, /* places in the application's memory that lead to functions */ pub stubs: HashMap<u32, u64>, pub page: (u64, u64), pub strs: HashMap<u32, u64>, pub images: HashMap<u64, Image>, said: bool, pub frames: u64, pub show: u64,
+    plans: Map<u32, Rc<Plan>>, /* texture of a SurfaceTexture, by the number of its surface */ pub tex: HashMap<u64, u32>, /* number and time of the picture in it */ pub shot: HashMap<u64, (u32, u64)>, /* places in the application's memory that lead to functions */ pub stubs: HashMap<u32, u64>, pub page: (u64, u64), pub strs: HashMap<u32, u64>, pub images: HashMap<u64, Image>, /* buffers of Java that vertices come from: where the context is, vertex array object, attribute */ pub held: Map<(usize, u32, u32), Ref>, said: bool, pub frames: u64, pub show: u64,
 }
 impl Egl { pub fn forget(&mut self, surface: u64) { self.tex.remove(&surface); self.shot.remove(&surface); } }
 pub fn egl(vm: &mut Vm) -> &'static mut Egl { &mut vm.proc().gl }
@@ -71,16 +71,16 @@ pub fn context(vm: &mut Vm) -> Option<&'static mut Context> {
     let t = vm.t().id;
     let e = egl(vm);
     if let Some((h, c)) = e.hot { if h == t { return Some(unsafe { &mut *c }); } }
-    let c = *e.cur.get(&t)?;
+    let cur = *e.cur.get(&t)?;
+    let c = &mut **e.ctxs.get_mut(&cur.ctx)?;
     // as on a phone, a frame gets its memory when something is drawn into it, in the size that the window has by then: an app that asks for the size after the device was turned, and draws once, relies on that
-    if let Some(s) = e.surfs.get(&c.draw) { if surf(&s.rc).fresh() { fit(s); } }
-    let c: *mut Context = &mut **e.ctxs.get_mut(&c.ctx)?;
+    if let Some(s) = e.surfs.get(&cur.draw) { if surf(&s.rc).fresh() && fit(s) && c.gpu.is_some() { host::attach(c); } }
     e.hot = Some((t, c));
-    Some(unsafe { &mut *c })
+    Some(c)
 }
 /// A window has another size now: whoever draws there finds out with the next call.
 pub fn resized(vm: &mut Vm) { egl(vm).hot = None; }
-/// Who draws, if somebody has set that: the line gl=gpu, gl=cpu or gl=auto (see tinydroid.Setelan). And do the pictures of the graphics card go into the window by themselves? straight=0: no
+/// Who draws, if somebody has set that: the line gl=gpu, gl=cpu or gl=auto (see tinydroid.Prefs). And do the pictures of the graphics card go into the window by themselves? straight=0: no
 fn chosen(vm: &mut Vm) { let b = vm.ext.files.slurp("/data/system/prefs").unwrap_or_default(); for l in String::from_utf8_lossy(&b).lines() { if let Some(v) = l.strip_prefix("gl=") { host::setting(v.trim()); } if let Some(v) = l.strip_prefix("straight=") { host::alone(v.trim() != "0"); } } }
 pub fn create_context(vm: &mut Vm, share: u64, ver: i32) -> u64 {
     if !matches!(ver, 1..=3) { return fail(vm, BAD_CONFIG); }
@@ -112,7 +112,7 @@ fn sweep(vm: &mut Vm) {
     let used: Vec<u64> = e.cur.values().flat_map(|c| [c.ctx, c.draw, c.read]).collect();
     let (go, stay): (Vec<u64>, Vec<u64>) = e.gone.drain(..).partition(|h| !used.contains(h));
     e.gone = stay;
-    for h in go { e.ctxs.remove(&h); if let Some(s) = e.surfs.remove(&h) { if let Some(w) = s.win { leave(vm, &w); } } }
+    for h in go { if let Some(c) = e.ctxs.remove(&h) { let c = &*c as *const Context as usize; e.held.retain(|k, _| k.0 != c); } if let Some(s) = e.surfs.remove(&h) { if let Some(w) = s.win { leave(vm, &w); } } }
     egl(vm).hot = None;
     if egl(vm).ctxs.is_empty() { crate::gl::show::leave(); }
 }
@@ -160,8 +160,8 @@ pub fn make_current(vm: &mut Vm, draw: u64, read: u64, ctx: u64) -> u64 {
     sweep(vm);
     1
 }
-/// The window may have another size by now.
-fn fit(s: &Sf) { let (w, h) = size(s); let q = surf(&s.rc); if s.win.is_some() && w > 0 && h > 0 && (w, h) != (q.w, q.h) { let (k, n) = (q.keep, q.frames); *q = Surface::new(w, h, q.f, q.z, q.st); q.keep = k; q.frames = n; } }
+/// The window may have another size by now. True: it has, and its memory on the card is gone
+fn fit(s: &Sf) -> bool { let (w, h) = size(s); let q = surf(&s.rc); let new = s.win.is_some() && w > 0 && h > 0 && (w, h) != (q.w, q.h); if new { let (k, n) = (q.keep, q.frames); *q = Surface::new(w, h, q.f, q.z, q.st); q.keep = k; q.frames = n; } new }
 pub fn query_surface(vm: &mut Vm, h: u64, a: i32) -> Option<i32> {
     let s = match egl(vm).surfs.get(&h) { Some(s) => s, None => { fail(vm, BAD_SURFACE); return None; } };
     let q = surf(&s.rc);
@@ -191,9 +191,8 @@ pub fn swap(vm: &mut Vm, h: u64) -> NRes {
     let shown = match far { Some(c) => host::swap(c, &rc, true), None => q.swap() };
     let solid = win.borrow().opaque() || !q.f.alpha();
     let (w, hh) = (q.w, q.h);
-    fit(s);
     // another size: its memory is new
-    if (q.w, q.h) != (w, hh) { if let Some(c) = context(vm) { if c.gpu.is_some() { host::attach(c); } } }
+    if fit(s) { if let Some(c) = context(vm) { if c.gpu.is_some() { host::attach(c); } } }
     e.frames += 1;
     if crate::gl::rec::on() && surf(&rc).card.is_none() { crate::gl::rec::swap(w, hh); }
     let b = match shown {
@@ -219,7 +218,7 @@ fn big(vm: &mut Vm, w: &SurfRc) {
     if l == 0 { return; }
     let r = vm.str_new("");
     let g = vm.global(r);
-    vm.ext.fw.loopers[l as usize].cbs.push_back(super::os::Cb::Call(g, "Ltinydroid/Setelan;", "look(Ljava/lang/String;)V", vec![]));
+    vm.ext.fw.loopers[l as usize].cbs.push_back(super::os::Cb::Call(g, "Ltinydroid/Prefs;", "look(Ljava/lang/String;)V", vec![]));
     super::os::wake_looper(vm, l);
 }
 /// A frame that shows a picture of a video and nothing else is that picture: the compositor puts videos on the screen for much less.
@@ -248,7 +247,7 @@ fn tell(vm: &mut Vm) {
         e.told = now;
         return vm.log(4, "gl", &s);
     }
-    let (calls, draws, prims, kb, dns) = context(vm).map_or((0, 0, 0, 0, 0), |c| { let kb = c.s().tex.values().map(|t| t.lv.iter().flatten().map(|l| l.px.len()).sum::<usize>()).sum::<usize>() >> 10; let r = (std::mem::take(&mut c.calls), std::mem::take(&mut c.draws), std::mem::take(&mut c.prims), kb, std::mem::take(&mut c.dns)); r });
+    let (calls, draws, prims, kb, dns) = context(vm).map_or((0, 0, 0, 0, 0), |c| { let kb = c.s().tex.values().map(|t| (0..t.lv.len().max(1)).filter_map(|i| t.level(i / t.faces(), i % t.faces())).map(|l| l.px.len()).sum::<usize>()).sum::<usize>() >> 10; let r = (std::mem::take(&mut c.calls), std::mem::take(&mut c.draws), std::mem::take(&mut c.prims), kb, std::mem::take(&mut c.dns)); r });
     let s = format!("frame of {:.1} ms: {:.2} ms in {} tiles, {:.2} ms in {} draw calls of {}, {} triangles; textures {kb} KiB", (now - e.told) as f64 / 60e6, ns as f64 / 60e6, t / 60, dns as f64 / 60e6, draws / 60, calls / 60, prims / 60);
     e.told = now;
     vm.log(4, "gl", &s);
@@ -263,7 +262,7 @@ pub fn holds(vm: &mut Vm, look: &dyn Fn(usize, usize) -> [usize; 3]) -> String {
     let of = |l: &Level| format!("{:?} {}x{}x{}", l.f, l.w, l.h, l.d);
     for (h, c) in &e.ctxs {
         let s = c.s();
-        for (n, t) in &s.tex { for (i, l) in t.lv.iter().enumerate() { if let Some(l) = l { add(&mut seen, "texture", format!("{n}.{i} {} x{}", of(l), Rc::strong_count(l)), l.px.as_ptr(), l.px.len()); } } }
+        for (n, t) in &s.tex { for i in 0..t.lv.len().max(1) { if let Some(l) = t.level(i / t.faces(), i % t.faces()) { add(&mut seen, "texture", format!("{n}.{i} {} x{}", of(l), Rc::strong_count(l)), l.px.as_ptr(), l.px.len()); } } }
         for (n, r) in &s.ren { if let Some(l) = &r.lv { add(&mut seen, "renderbuffer", format!("{n} {} samples {}", of(l), r.samples), l.px.as_ptr(), l.px.len()); } }
         for (n, b) in &s.buf { add(&mut seen, "buffer", format!("{n}"), b.d.as_ptr(), b.d.capacity()); }
         if let Some(p) = &c.pass { add(&mut seen, "recording", format!("context {h:x}"), p.vtx.as_ptr() as *const u8, p.vtx.capacity() * 4); }
@@ -319,6 +318,7 @@ pub fn into_tex(c: &mut Context, b: &Rc<Bmp>, n: u32, kind: usize) {
         let p = std::array::from_fn(|k| { let (o, st) = f.plane(k); let h = (k > 0) as usize; unsafe { f.px.as_ptr().add(o + (ct >> h) * st + (cl >> h)) } });
         let st = std::array::from_fn(|k| f.plane(k).1);
         t.yuv = Some((Planes { p, st, k: Yuv::of(f).floats() }, cw as i32, ch as i32, Rc::new(b.clone())));
+        t.img = None;
         t.lv.clear();
         return;
     }
@@ -332,7 +332,7 @@ pub fn into_tex(c: &mut Context, b: &Rc<Bmp>, n: u32, kind: usize) {
 // ---- functions of GLES and GL10 in Java ----
 #[derive(Clone, Copy, PartialEq)]
 enum P { Int, Long, Float, /* bytes of an element; an offset follows */ Arr(u8), Buf, Str, Strs }
-struct Plan { k: usize, p: Vec<P>, ret: u8, own: u8, name: String, inst: bool }
+struct Plan { k: usize, p: Vec<P>, ret: u8, own: u8, name: String, inst: bool, /* the memory of a buffer is read later, when something is drawn (1), or not any more (2: an attribute that is off, 3: vertex array objects that are gone) */ later: u8 }
 /// Functions whose arguments are others than in C
 const OWN: &[(&str, &str)] = &[("glShaderSource", "(ILjava/lang/String;)V"), ("glGetShaderInfoLog", ""), ("glGetProgramInfoLog", ""), ("glGetShaderSource", "(I)"), ("glGetActiveAttrib", "(II["), ("glGetActiveAttrib", "(IIL"), ("glGetActiveUniform", "(II["), ("glGetActiveUniform", "(IIL"), ("glGetActiveUniformBlockName", "(II)"), ("glGetTransformFeedbackVarying", "(II["), ("glGetTransformFeedbackVarying", "(IIL"), ("glMapBufferRange", ""), ("glGetBufferPointerv", "")];
 fn plan(vm: &mut Vm, m: u32) -> Rc<Plan> {
@@ -343,6 +343,7 @@ fn plan(vm: &mut Vm, m: u32) -> Rc<Plan> {
     let own = OWN.iter().position(|(n, s)| *n == name && d.starts_with(s)).map_or(0, |k| k as u8 + 1);
     let base = name.strip_suffix("Bounds").unwrap_or(&name);
     let k = api::find(base).unwrap_or(usize::MAX);
+    let later = match base { "glVertexAttribPointer" | "glVertexAttribIPointer" => 1, "glDisableVertexAttribArray" => 2, "glDeleteVertexArrays" => 3, _ => 0 };
     let mut p = vec![];
     let s = d.as_bytes();
     let mut i = 1;
@@ -358,7 +359,7 @@ fn plan(vm: &mut Vm, m: u32) -> Rc<Plan> {
     }
     let ret = s[i + 1];
     if k == usize::MAX && own == 0 && !name.starts_with('_') { vm.log(5, "gl", &format!("missing: {name}")); }
-    let r = Rc::new(Plan { k, p, ret, own, name, inst });
+    let r = Rc::new(Plan { k, p, ret, own, name, inst, later });
     egl(vm).plans.insert(m, r.clone());
     r
 }
@@ -399,7 +400,7 @@ fn java(vm: &mut Vm, m: u32, a: A) -> NRes {
     let asks = p.name.starts_with("glGet") || p.name.starts_with("glGen");
     let mut back: Option<(Ref, usize, usize)> = None;
     let mut tmp = [0u64; 64];
-    let mut room = usize::MAX;
+    let (mut room, mut buf) = (usize::MAX, 0);
     for q in &p.p {
         match q {
             P::Int => { x.i[i] = a.i(s) as i64 as u64; i += 1; s += 1; }
@@ -417,7 +418,7 @@ fn java(vm: &mut Vm, m: u32, a: A) -> NRes {
                 }
                 i += 1;
             }
-            P::Buf => { let r = a.r(s); x.i[i] = if r == 0 { 0 } else { super::buf_at(vm, r) as usize as u64 }; i += 1; s += 1; }
+            P::Buf => { let r = a.r(s); buf = r; x.i[i] = if r == 0 { 0 } else { super::buf_at(vm, r) as usize as u64 }; i += 1; s += 1; }
             P::Str => { let r = a.r(s); let t = if r == 0 { String::new() } else { vm.str_get(r) }; keep.push(std::ffi::CString::new(t).unwrap_or_default()); x.i[i] = keep.last().unwrap().as_ptr() as usize as u64; i += 1; s += 1; }
             P::Strs => { let r = a.r(s); for k in 0..if r == 0 { 0 } else { vm.heap.len(r) } { let t = vm.str_get(vm.heap.r32(r, 8 + k * 4)); keep.push(std::ffi::CString::new(t).unwrap_or_default()); list.push(keep.last().unwrap().as_ptr() as usize as u64); } x.i[i] = list.as_ptr() as usize as u64; i += 1; s += 1; }
         }
@@ -427,6 +428,18 @@ fn java(vm: &mut Vm, m: u32, a: A) -> NRes {
     let need = if n.starts_with("glDelete") || n.starts_with("glGen") && !n.ends_with("Mipmap") { x.n(0).max(0) as usize } else if let Some(r) = n.strip_prefix("glUniform") { let k = if r.starts_with("Matrix") { let d: Vec<usize> = r.bytes().filter(|b| b.is_ascii_digit()).map(|b| (b - b'0') as usize).collect(); d[0] * d.last().unwrap() } else { r.bytes().next().map_or(1, |b| b.wrapping_sub(b'0') as usize) }; if r.ends_with('v') { x.n(1).max(0) as usize * k } else { 0 } } else { 0 };
     if room != usize::MAX && need > room { return err("Ljava/lang/IllegalArgumentException;", "length - offset < count < needed"); }
     let r = api::call(c, p.k, &x);
+    // Many apps make a buffer for this call and forget it. On a phone its numbers are mostly still there when it has been collected before something is drawn; here zeros take their place at
+    // once, and a part of the picture would be missing now and then. So it stays until the attribute gets another one or is off.
+    if p.later != 0 {
+        let (h, k) = (c as *const Context as usize, x.i[0] as u32);
+        match p.later {
+            1 if buf != 0 => if (k as usize) < ATTRS { egl(vm).held.insert((h, c.vao, k), buf); },
+            // (on the graphics card it is not known here which vertex array object is meant)
+            _ if c.gpu.is_some() => {}
+            3 => egl(vm).held.retain(|k, _| k.0 != h || c.vaos.contains_key(&k.1)),
+            _ => { egl(vm).held.remove(&(h, c.vao, k)); }
+        }
+    }
     if let Some((r, o, n)) = back { unsafe { std::ptr::copy_nonoverlapping(tmp.as_ptr() as *const u8, vm.heap.ptr(r).add(o), n); } }
     Ok(match p.ret { b'V' => 0, b'Z' => (r as u8 != 0) as u64, b'L' => if r < 4096 { 0 } else { let t = unsafe { std::ffi::CStr::from_ptr(r as usize as *const _) }.to_string_lossy().into_owned(); vm.str_new(&t) as u64 }, b'J' => r, _ => r as u32 as u64 })
 }

@@ -95,7 +95,7 @@ pub struct Layout {
     pub refs: *const u16,
 }
 
-/// What collections cost, for tests/sampah.sh: number, time and the longest of minor and full ones, of steps and of the ends of marking in steps, and the time of their parts.
+/// What collections cost, for tests/perf/garbage.sh: number, time and the longest of minor and full ones, of steps and of the ends of marking in steps, and the time of their parts.
 #[derive(Default)]
 pub struct Tally { pub sort: [[u64; 3]; 4], pub part: [[u64; PARTS.len()]; 4], at: u64, now: usize, /* the parts of this one */ row: [u64; PARTS.len()] }
 /// (the last one: roots that did not change, for marking in steps)
@@ -281,6 +281,8 @@ impl Heap {
     // ---- raw access ----
     #[inline(always)]
     pub fn ptr(&self, r: Ref) -> *mut u8 { (self.base + r as usize) as *mut u8 }
+    /// Does this object stay where it is for as long as it lives?
+    pub fn fixed(&self, r: Ref) -> bool { let g = &self.regions[(r >> RSHIFT) as usize]; g.kind == R_LARGE || g.pinned }
     #[inline(always)]
     pub fn hdr(&self, r: Ref) -> u32 { unsafe { *(self.ptr(r) as *const u32) } }
     #[inline(always)]

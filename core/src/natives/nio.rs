@@ -25,7 +25,7 @@ macro_rules! ux { ($vm:expr, $e:expr) => { match $e { Ok(v) => v, Err(e) => retu
 fn attrs(vm: &mut Vm, o: Ref, s: Stat) {
     let (sec, ns) = ((s.mtime.div_euclid(1000)) as u64, (s.mtime.rem_euclid(1000) * 1_000_000) as u64);
     let uid = vm.ext.uid() as u64;
-    for (f, v) in [("st_mode", s.mode as u64), ("st_ino", s.ino), ("st_dev", 1), ("st_rdev", 0), ("st_nlink", s.nlink as u64), ("st_uid", uid), ("st_gid", uid), ("st_size", s.size), ("st_atime_sec", sec), ("st_atime_nsec", ns), ("st_mtime_sec", sec), ("st_mtime_nsec", ns), ("st_ctime_sec", sec), ("st_ctime_nsec", ns), ("st_birthtime_sec", sec)] { vm.set_field(o, f, v); }
+    for (f, v) in [("st_mode", s.mode as u64), ("st_ino", s.ino), ("st_dev", 1), ("st_rdev", s.dev()), ("st_nlink", s.nlink as u64), ("st_uid", uid), ("st_gid", uid), ("st_size", s.size), ("st_atime_sec", sec), ("st_atime_nsec", ns), ("st_mtime_sec", sec), ("st_mtime_nsec", ns), ("st_ctime_sec", sec), ("st_ctime_nsec", ns), ("st_birthtime_sec", sec)] { vm.set_field(o, f, v); }
 }
 /// What `poll` reports for a descriptor.
 fn ready(vm: &mut Vm, fd: i32, ev: u32) -> u32 { match vm.ext.files.get(fd) { Err(_) => 0x20, Ok(f) => match f.borrow().kind { FKind::Net(h) => vm.host.net_poll(h) as u32 & (ev | 0x18), _ => (if vm.ext.files.readable(fd) { ev & 1 } else { 0 }) | (if f.borrow().room() { ev & 4 } else { 0 }) } } }
@@ -56,7 +56,7 @@ fn accept(vm: &mut Vm, server: Ref, new: Ref, who: Ref) -> NRes {
         Ok(Some(n)) => {
             let k = vm.heap.class_of(new);
             vm.heap.w32(new, vm.field_off(k, "descriptor"), n as u32);
-            let (ip, port) = vm.ext.files.tcp_end(n, true).unwrap_or(([127, 0, 0, 1], 0));
+            let (ip, port) = vm.ext.files.tcp_end(n, true).unwrap_or((crate::vfs::SELF.into(), 0));
             let o = vm.heap.new_obj(c);
             let ip = inet(vm, None, &ip);
             let m = vm.method(c, "<init>", "(Ljava/net/InetAddress;I)V");
@@ -95,7 +95,7 @@ pub fn register(n: &mut Nats) {
     n.n("symlink0", |vm, a| { let r = vm.ext.files.fs.symlink(&cstr(a.j(0)), &cstr(a.j(2))); ux!(vm, r); Ok(0) });
     for k in ["link0", "mknod0"] { n.n(k, |vm, _| fail(vm, 1)); }
     for k in ["chown0", "lchown0", "fchown", "futimes", "fclose"] { n.n(k, |_, _| Ok(0)); }
-    n.n("opendir0", |vm, a| { let r = vm.ext.files.list(&cstr(a.j(0))); let mut v = ux!(vm, r); v.reverse(); Ok(crate::handle(v)) });
+    n.n("opendir0", |vm, a| { let r = crate::a64::proc::list(vm, &cstr(a.j(0))); let mut v = ux!(vm, r); v.reverse(); Ok(crate::handle(v)) });
     n.n("readdir", |vm, a| { let v = unsafe { &mut *(a.j(0) as usize as *mut Vec<String>) }; Ok(match v.pop() { Some(s) => vm.arr_bytes(s.as_bytes()) as u64, None => 0 }) });
     n.n("closedir", |_, a| { unsafe { drop(Box::from_raw(a.j(0) as usize as *mut Vec<String>)); } Ok(0) });
     for k in ["getpwuid", "getgrgid"] { n.n(k, |vm, _| Ok(vm.arr_bytes(b"u0_a85") as u64)); }

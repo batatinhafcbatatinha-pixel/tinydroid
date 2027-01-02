@@ -45,6 +45,9 @@ fn let_go(vm: &mut Vm, h: i64) {
     for g in go { crate::free::<SurfRc>(g.1); }
     drop(std::mem::replace(unsafe { &mut *(h as usize as *mut SurfRc) }, Rc::new(RefCell::new(Surf { dead: true, ..Default::default() }))));
 }
+/// In a parcel goes the window itself: whoever gets it draws into the same one. Nothing goes for one that has been released.
+fn goes(vm: &mut Vm, parcel: Ref, h: i64) { let p = native_of(vm, parcel, "mNativePtr"); super::os::parcel_put(p, if h == 0 { Rc::new(()) } else { Rc::new(sf(h).clone()) }) }
+fn came(vm: &mut Vm, parcel: Ref) -> Option<SurfRc> { let p = native_of(vm, parcel, "mNativePtr"); super::os::parcel_get(p) }
 
 /// `held`: the host could not take the last change. `band`: the lines that are drawn. `grab`: somebody wants all of it.
 /// `turn`: how the device is held, in quarters from the way it was made; `w` and `h` are what one sees then. `wait`: it was
@@ -82,6 +85,11 @@ pub fn grab(vm: &mut Vm) -> Option<Vec<u32>> {
         Grab::Done(v) => Some(v),
         _ => { s.grab = Grab::Wanted; s.damage = IRect::new(0, 0, s.w, s.h); rt_schedule(vm); None }
     }
+}
+/// Why a part of such a picture is black, if a window on the screen forbids pictures. Whoever sees only the picture takes it for an app that draws nothing.
+pub fn veiled(vm: &Vm) -> Option<String> {
+    let s = &vm.ext.fw.screen;
+    flatten(vm, None, &IRect::new(0, 0, s.w, s.h)).iter().find(|v| v.secret()).map(|v| format!("{} forbids pictures (FLAG_SECURE): it is black in them, but not on the screen", v.s.borrow().name))
 }
 
 /// Ask for a compositor pass at the next frame.
@@ -785,8 +793,8 @@ pub fn register(n: &mut Nats) {
         Ok(crate::handle(rc))
     });
     n.n("nativeCopyFromSurfaceControl", |_, a| Ok(crate::handle(sf(a.j(0)).clone())));
-    n.n("nativeReadFromParcel", |_, _| Ok(0));
-    n.n("nativeWriteToParcel", |_, _| Ok(0));
+    n.n("nativeReadFromParcel", |vm, a| Ok(came(vm, a.r(0)).map_or(0, crate::handle)));
+    n.n("nativeWriteToParcel", |vm, a| { goes(vm, a.r(2), a.j(0)); Ok(0) });
     n.n("nativeRelease", |vm, a| { let s = unsafe { *Box::from_raw(a.j(0) as usize as *mut SurfRc) }; drop(s); rt_schedule(vm); Ok(0) });
     n.n("nativeDisconnect", |_, _| Ok(0));
     n.n("nativeGetHandle", |_, a| Ok(sf(a.j(0)).borrow().id));
@@ -827,7 +835,13 @@ pub fn register(n: &mut Nats) {
     n.n("nativeGetWidth", |_, a| Ok(sf(a.j(0)).borrow().w as u64));
     n.n("nativeGetHeight", |_, a| Ok(sf(a.j(0)).borrow().h as u64));
     n.n("nativeGetNextFrameNumber", |_, a| Ok(sf(a.j(0)).borrow().frames + 1));
-    for s in ["nativeIsConsumerRunningBehind", "nativeAllocateBuffers", "nativeSetScalingMode", "nativeForceScopedDisconnect", "nativeAttachAndQueueBufferWithColorSpace", "nativeSetSharedBufferModeEnabled", "nativeSetAutoRefreshEnabled", "nativeSetFrameRate", "nativeReadFromParcel", "nativeWriteToParcel"] { n.n(s, |_, _| Ok(0)); }
+    for s in ["nativeIsConsumerRunningBehind", "nativeAllocateBuffers", "nativeSetScalingMode", "nativeForceScopedDisconnect", "nativeAttachAndQueueBufferWithColorSpace", "nativeSetSharedBufferModeEnabled", "nativeSetAutoRefreshEnabled", "nativeSetFrameRate"] { n.n(s, |_, _| Ok(0)); }
+    n.n("nativeReadFromParcel", |vm, a| {
+        let s = came(vm, a.r(2));
+        if a.j(0) != 0 { if s.as_ref().is_some_and(|s| Rc::ptr_eq(sf(a.j(0)), s)) { return Ok(a.j(0) as u64); } let_go(vm, a.j(0)); }
+        Ok(s.map_or(0, crate::handle))
+    });
+    n.n("nativeWriteToParcel", |vm, a| { goes(vm, a.r(2), a.j(0)); Ok(0) });
     n.n("nativeLockCanvas", |vm, a| { let s = sf(a.j(0)).clone(); wait(vm, &s)?; lock(vm, &s, a.r(2))?; if a.r(3) != 0 { let r = IRect::new(0, 0, s.borrow().w, s.borrow().h); set_recti(vm, a.r(3), &r); } s.borrow_mut().held.push(a.j(0)); Ok(a.j(0) as u64) });
     n.n("nativeUnlockCanvasAndPost", |vm, a| { let s = sf(a.j(0)).clone(); unlock(vm, &s, a.r(2)); Ok(0) });
 

@@ -1,6 +1,6 @@
 //! Native code: an arm64 processor, the kernel it expects and JNI.
 pub mod activity;
-pub mod blok;
+pub mod blocks;
 pub mod child;
 pub mod cpu;
 pub mod elfw;
@@ -16,6 +16,7 @@ pub mod jit { pub fn invalidate(_: u64, _: u64) {} pub fn on() -> bool { false }
 pub mod jni;
 pub mod mediandk;
 pub mod ndk;
+pub mod own;
 pub mod parts;
 pub mod pict;
 pub mod proc;

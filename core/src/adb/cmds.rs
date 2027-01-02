@@ -8,9 +8,10 @@ use crate::zone::date;
 pub fn inner(cx: &Cx, p: &str) -> bool { if cx.app() { return false; } let p = crate::vfs::norm(p); p.strip_prefix("/proc/self/").or(p.strip_prefix("/proc/4321/")).is_some_and(|r| ["fd", "fdinfo", "task", "maps", "smaps", "mem", "environ", "exe", "cwd", "root", "auxv"].contains(&r.split('/').next().unwrap())) || p.starts_with("/dev/fd/") }
 pub fn stat(cx: &Cx, p: &str, follow: bool) -> Result<Stat, i32> { if inner(cx, p) { return Err(13); } if ROOTS.contains(&p) { let s = crate::a64::proc::stat_path(cx.vm(), p, follow); return s.or(Ok(Stat { mode: S_DIR | 0o755, size: 4096, mtime: 0, ino: 3, nlink: 2 })); } crate::a64::proc::stat_path(cx.vm(), p, follow) }
 /// What lies at the top, wherever it comes from
-const ROOTS: [&str; 10] = ["/", "/apex", "/data", "/dev", "/mnt", "/proc", "/sdcard", "/storage", "/system", "/vendor"];
+const ROOTS: [&str; 11] = ["/", "/apex", "/data", "/dev", "/mnt", "/proc", "/sdcard", "/storage", "/sys", "/system", "/vendor"];
 pub fn list(cx: &Cx, p: &str) -> Result<Vec<String>, i32> {
-    let mut v = match p { "/" => ROOTS[1..].iter().map(|x| x[1..].to_string()).collect(), "/dev" => ["null", "random", "urandom", "zero"].map(String::from).to_vec(), "/proc" => ["4321", "cpuinfo", "loadavg", "meminfo", "self", "stat", "uptime", "version"].map(String::from).to_vec(), "/proc/self" | "/proc/4321" => ["cmdline", "comm", "limits", "stat", "statm", "status"].map(String::from).to_vec(), p => { let s = stat(cx, p, true)?; if s.mode & S_DIR == 0 || s.mode & 0o170000 != S_DIR { return Err(20); } cx.vm().ext.files.fs.list(p)? } };
+    if stat(cx, p, true)?.mode & 0o170000 != S_DIR { return Err(20); }
+    let mut v = if p == "/" { ROOTS[1..].iter().map(|x| x[1..].to_string()).collect() } else { crate::a64::proc::list(cx.vm(), p)? };
     v.sort();
     Ok(v)
 }
@@ -215,7 +216,21 @@ fn groups(uid: u32) -> Vec<(u32, String)> {
     v
 }
 fn group(g: u32) -> String { match g { 1015 => "sdcard_rw".into(), g => user(g) } }
-fn context(uid: u32) -> String { match uid { SHELL => "u:r:shell:s0".into(), 1000 => "u:r:system_app:s0".into(), u => { let k = u.saturating_sub(10000); format!("u:r:untrusted_app:s0:c{},c{},c512,c768", k & 255, 256 + (k >> 8 & 255)) } } }
+/// What SELinux calls a user. With an app it is said for which version of Android that was made: Termux decides by it how it starts programs
+pub fn context(uid: u32, target: i32) -> String {
+    let u = match uid { SHELL => return "u:r:shell:s0".into(), 1000 => return "u:r:system_app:s0".into(), u => u.saturating_sub(10000) };
+    let own = format!("c{},c{},", u & 255, 256 + (u >> 8 & 255));
+    let (kind, own) = match target { 1..=25 => ("_25", ""), 26 | 27 => ("_27", ""), 28 => ("_27", &own[..]), 29 => ("_29", &own[..]), _ => ("", &own[..]) };
+    format!("u:r:untrusted_app{kind}:s0:{own}c512,c768")
+}
+/// What SELinux calls a file. That is decided by its place, too.
+pub fn label(uid: u32, target: i32, p: &str) -> String {
+    let under = |l: &[&str]| l.iter().any(|d| p.strip_prefix(*d).is_some_and(|r| r.is_empty() || r.starts_with('/')));
+    if under(&["/data/data", "/data/user", "/data/user_de"]) { let c = context(uid, target); return format!("u:object_r:app_data_file{}", &c[c.find(":s0").unwrap_or(0)..]); }
+    let what = if under(&["/storage", "/sdcard"]) { "fuse" } else if under(&["/data/app"]) { "apk_data_file" } else if under(&["/data/local/tmp"]) { "shell_data_file" } else if under(&["/data"]) { "system_data_file" }
+        else if under(&["/proc"]) { "proc" } else if under(&["/sys"]) { "sysfs" } else if under(&["/dev"]) { "device" } else if p == "/" { "rootfs" } else { "system_file" };
+    format!("u:object_r:{what}:s0")
+}
 /// Whose is this file, and which group's? Behind all of them is one user of this computer, so the place decides.
 fn owner(p: &str) -> (u32, u32) {
     let p = &crate::vfs::norm(p)[..];
@@ -224,13 +239,16 @@ fn owner(p: &str) -> (u32, u32) {
 }
 const BUILTIN: [&str; 26] = [":", ".", "source", "true", "false", "cd", "pwd", "echo", "printf", "test", "[", "[[", "export", "unset", "set", "shift", "exit", "return", "break", "continue", "read", "exec", "eval", "type", "command", "local"];
 const PROGRAMS: [&str; 100] = ["am", "appops", "awk", "base64", "basename", "bugreport", "cal", "cat", "chcon", "chmod", "chown", "chgrp", "clear", "cmd", "cmp", "content", "cp", "cut", "date", "dd", "df", "dirname", "dmesg", "du", "dumpsys", "env", "expr", "file", "find", "free", "getenforce", "getprop", "grep", "egrep", "fgrep", "groups", "head", "hostname", "id", "ime", "input", "kill", "killall", "ln", "logcat", "log", "ls", "md5sum", "mkdir", "mktemp", "monkey", "more", "mount", "mv", "netstat", "nl", "nohup", "pgrep", "pidof", "pkill", "pm", "printenv", "ps", "readlink", "realpath", "reboot", "restorecon", "rev", "rm", "rmdir", "run-as", "screencap", "sed", "seq", "service", "setenforce", "setprop", "settings", "sh", "sha1sum", "sha256sum", "sleep", "sort", "stat", "svc", "sync", "tac", "tail", "tee", "time", "timeout", "top", "touch", "toybox", "tr", "uiautomator", "uname", "uniq", "uptime", "wc"];
-const MORE: [&str; 17] = ["game", "gl", "inti", "web", "putar", "which", "whoami", "wm", "xargs", "xxd", "yes", "start", "stop", "umask", "fps", "laju", "bantuan"];
+const MORE: [&str; 17] = ["game", "gl", "cores", "web", "rotate", "which", "whoami", "wm", "xargs", "xxd", "yes", "start", "stop", "umask", "fps", "rate", "help"];
 pub fn find(cx: &Cx, n: &str) -> Option<String> { if cx.app() && exec::hidden(n) { None } else if PROGRAMS.contains(&n) || MORE.contains(&n) && n != "umask" { Some(format!("/system/bin/{n}")) } else { None } }
 /// Every program that can be started by its name
 pub fn names() -> impl Iterator<Item = &'static str> { PROGRAMS.iter().chain(MORE.iter()).copied() }
 
 /// Is there a program with this name in /system/bin? The shell has some of its words there, too.
-pub fn file(cx: &Cx, n: &str) -> bool { !n.is_empty() && (find(cx, n).is_some() || matches!(n, "echo" | "printf" | "test" | "[" | "true" | "false" | "pwd")) }
+pub fn file(cx: &Cx, n: &str) -> bool { !n.is_empty() && (find(cx, n).is_some() || WORDS.contains(&n)) }
+const WORDS: [&str; 7] = ["echo", "printf", "test", "[", "true", "false", "pwd"];
+/// What an app finds there
+pub fn tools() -> impl Iterator<Item = &'static str> { names().filter(|n| *n != "umask" && !exec::hidden(n)).chain(WORDS) }
 /// Run one command: a word of the shell itself, or a program.
 pub async fn run(sh: &mut Sh, a: Vec<String>, fd: Fds) -> i32 {
     let cx = sh.cx.clone();
@@ -251,16 +269,17 @@ pub async fn run(sh: &mut Sh, a: Vec<String>, fd: Fds) -> i32 {
         // (one that lies in the archive of its app is a file only once somebody has opened it)
         drop(File::open(cx, &p, 0, 0));
         let b = cx.vm().ext.files.slurp(&p);
-        // one that is for another program than the shell
+        // one that is for another program than this shell: also for a shell that the app brings along
         if let Some(l) = b.as_ref().and_then(|b| b.strip_prefix(b"#!")).and_then(|b| b.split(|c| *c == b'\n').next()) {
             let l = String::from_utf8_lossy(l).trim().to_string();
             let (i, o) = l.split_once([' ', '\t']).map_or((&l[..], ""), |(i, o)| (i, o.trim()));
-            if !matches!(i.rsplit('/').next(), Some("sh" | "bash" | "env")) && sh.path(i) != p && stat(cx, &sh.path(i), true).is_ok() {
+            let ours = matches!(i.rsplit('/').next(), Some("sh" | "bash" | "env")) && !sh.path(i).starts_with("/data/");
+            if !ours && sh.path(i) != p && stat(cx, &sh.path(i), true).is_ok() {
                 let v = [i, o].into_iter().filter(|x| !x.is_empty()).map(String::from).chain([p]).chain(a.into_iter().skip(1)).collect();
                 return Box::pin(run(sh, v, fd)).await;
             }
         }
-        return match b { Some(b) if !b.starts_with(b"\x7fELF") => { let mut s = sh.clone(); s.args = a; let r = s.eval(&String::from_utf8_lossy(&b), fd).await; s.over.unwrap_or(r) } Some(_) => { let env = sh.exported.iter().filter_map(|n| Some(format!("{n}={}", sh.vars.get(n)?))).collect(); exec::program(cx, p, sh.cwd.clone(), a, env, fd).await } None => { fd.e.write(cx, format!("/system/bin/sh: {full}: inaccessible or not found\n").as_bytes()).await; 127 } };
+        return match b { Some(b) if !b.starts_with(b"\x7fELF") => { let mut s = sh.clone(); s.args = a; let r = s.eval(&String::from_utf8_lossy(&b), fd).await; s.over.unwrap_or(r) } Some(_) => { let env = sh.exported.iter().filter_map(|n| Some(format!("{n}={}", sh.vars.get(n)?))).collect(); cx.0.real.set(!sh.reads); exec::program(cx, p, sh.cwd.clone(), a, env, fd).await } None => { fd.e.write(cx, format!("/system/bin/sh: {full}: inaccessible or not found\n").as_bytes()).await; 127 } };
     }
     match name.as_str() {
         // ---- the shell's own words ----
@@ -733,7 +752,8 @@ pub async fn run(sh: &mut Sh, a: Vec<String>, fd: Fds) -> i32 {
             let g = groups(u);
             let one = |x: &(u32, String)| if has('n') { x.1.clone() } else { x.0.to_string() };
             let full = |x: &(u32, String)| format!("{}({})", x.0, x.1);
-            say(if has('Z') { context(u) } else if has('u') || has('g') { one(&g[0]) } else if has('G') { g.iter().map(one).collect::<Vec<_>>().join(" ") } else { format!("uid={0} gid={0} groups={1} context={2}", full(&g[0]), g.iter().map(full).collect::<Vec<_>>().join(","), context(u)) } + "\n").await
+            let se = context(u, if u == cx.vm().ext.uid() { cx.vm().ext.fw.target } else { 0 });
+            say(if has('Z') { se } else if has('u') || has('g') { one(&g[0]) } else if has('G') { g.iter().map(one).collect::<Vec<_>>().join(" ") } else { format!("uid={0} gid={0} groups={1} context={2}", full(&g[0]), g.iter().map(full).collect::<Vec<_>>().join(","), se) } + "\n").await
         }
         "whoami" => say(user(sh.uid) + "\n").await,
         "groups" => say(groups(sh.uid).into_iter().map(|g| g.1).collect::<Vec<_>>().join(" ") + "\n").await,

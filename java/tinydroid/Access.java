@@ -44,7 +44,7 @@ public abstract class Access extends IAccessibilityManager.Stub {
                 Wm.Win f = Wm.get().focus;
                 if (f != null) for (Eye e : eyes) if (e.w.asBinder() == f.client.asBinder()) return e;
                 long left = end - SystemClock.uptimeMillis();
-                if (left <= 0 || Looper.myLooper() == Looper.getMainLooper()) return null;
+                if (left <= 0 || Looper.myLooper() == Boot.looper) return null;
                 try { eyes.wait(left); } catch (InterruptedException e) { return null; }
             }
             for (Eye e : eyes) if (e.id == id) return e;
@@ -95,7 +95,7 @@ public abstract class Access extends IAccessibilityManager.Stub {
 
     /** The views of the window that has the focus, the way `uiautomator dump` writes them. Not for the thread that draws. */
     static String dump(boolean few) throws java.io.IOException {
-        UiAutomation u = new UiAutomation(Looper.getMainLooper(), Sys.implement(Probe.Hand.class));
+        UiAutomation u = new UiAutomation(Boot.looper, Sys.implement(Probe.Hand.class));
         u.connect(UiAutomation.FLAG_DONT_SUPPRESS_ACCESSIBILITY_SERVICES);
         try {
             AccessibilityServiceInfo i = u.getServiceInfo();
@@ -183,8 +183,8 @@ public abstract class Access extends IAccessibilityManager.Stub {
             Probe.robot();
             int k = a == AccessibilityService.GLOBAL_ACTION_BACK ? KeyEvent.KEYCODE_BACK : a == AccessibilityService.GLOBAL_ACTION_HOME ? KeyEvent.KEYCODE_HOME : 0;
             if (k == 0) return false;
-            Handler h = new Handler(Looper.getMainLooper());
-            for (int i = 0; i < 2; i++) { int n = i; h.post(() -> { long t = SystemClock.uptimeMillis(); Wm.input(n, 0, 0, t, t * 1000000, k, 0); }); }
+            Handler h = new Handler(Boot.looper);
+            for (int i = 0; i < 2; i++) { int n = i; h.post(() -> Wm.input(n, 0, 0, SystemClock.uptimeMillis() * 1000000, k, 0)); }
             return true;
         }
         public float getMagnificationScale(int d) { return 1; }

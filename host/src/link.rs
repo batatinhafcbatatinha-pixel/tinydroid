@@ -39,20 +39,20 @@ fn end(data: &str) {
     let _ = std::fs::remove_file(file(data));
     UNTIL.store(0, Ordering::Relaxed);
 }
-/// An app opens a page: "<apk> <name> <name>...", the names that it wants to hear from.
+/// An app opens a page: "<name> <name>... <apk>", the names that it wants to hear from.
 fn expect(data: &str, s: &str) {
-    let mut w = s.split(' ').filter(|x| !x.is_empty());
-    let Some(apk) = w.next() else { return };
+    let Some((names, apk)) = s.split_once(" /") else { return };
+    let apk = format!("/{apk}");
     let mut l = list(data);
     l.retain(|x| x.0 > now());
-    let mut want: Vec<String> = w.map(|x| x.to_lowercase()).filter(|x| fit(x)).take(8).collect();
+    let mut want: Vec<String> = names.split(' ').map(|x| x.to_lowercase()).filter(|x| fit(x)).take(8).collect();
     want.retain(|x| !l.iter().any(|y| y.1 == *x && y.2 != apk));
     let all: Vec<String> = l.iter().map(|x| x.1.clone()).filter(|x| !want.contains(x)).chain(want.iter().cloned()).collect();
     if want.is_empty() { return; }
     let got = crate::os::link::claim(&all, &back(data));
     l.retain(|x| got.contains(&x.1) && !want.contains(&x.1));
     let until = now() + LONG;
-    l.extend(want.into_iter().filter(|x| got.contains(x)).map(|x| (until, x, apk.to_string())));
+    l.extend(want.into_iter().filter(|x| got.contains(x)).map(|x| (until, x, apk.clone())));
     if l.is_empty() { return; }
     eprintln!("the browser may answer to {}", l.iter().map(|x| x.1.as_str()).collect::<Vec<_>>().join(", "));
     let _ = crate::os::private(&file(data), l.iter().map(|x| format!("{} {} {}\n", x.0, x.1, x.2)).collect::<String>().as_bytes());
@@ -78,10 +78,10 @@ fn back(data: &str) -> Vec<String> {
 }
 /// Once in every turn of the device: does an app open a page, has an answer come, has it taken too long?
 pub fn turn(m: &mut Machine, data: &str) {
-    if m.vm.ext.fw.cmds.iter().any(|c| c.starts_with("kembali ")) {
-        let (a, b): (Vec<String>, Vec<String>) = std::mem::take(&mut m.vm.ext.fw.cmds).into_iter().partition(|c| c.starts_with("kembali "));
+    if m.vm.ext.fw.cmds.iter().any(|c| c.starts_with("return ")) {
+        let (a, b): (Vec<String>, Vec<String>) = std::mem::take(&mut m.vm.ext.fw.cmds).into_iter().partition(|c| c.starts_with("return "));
         m.vm.ext.fw.cmds = b;
-        for c in a { expect(data, &c["kembali ".len()..]); }
+        for c in a { expect(data, &c["return ".len()..]); }
     }
     let t = UNTIL.load(Ordering::Relaxed);
     if t == 0 { return; }

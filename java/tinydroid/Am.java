@@ -25,7 +25,8 @@ public abstract class Am extends IActivityManager.Stub {
     static void shortage(String level) { try { if (get().app != null) get().app.scheduleTrimMemory(Integer.parseInt(level)); } catch (RemoteException e) { } }
     static CompatibilityInfo compat() { return CompatibilityInfo.DEFAULT_COMPATIBILITY_INFO; }
 
-    public void attachApplication(IApplicationThread t, long seq) {
+    public void attachApplication(IApplicationThread t, long seq) throws RemoteException {
+        if (seq != 0) { Realm.attached(t, (int) seq); return; }
         app = t;
         Probe test = Probe.asked(Boot.intent);
         // (`am instrument` has looked already, but others can start this process, too)
@@ -47,7 +48,7 @@ public abstract class Am extends IActivityManager.Stub {
                 new Configuration(Boot.config()), compat(), null, core, "unknown", null, null, new long[0]);
         } catch (RemoteException e) { throw new RuntimeException(e); }
         Boot.clock();
-        Setelan.moved();
+        Prefs.moved();
         Atm.get().go();
     }
 
@@ -63,7 +64,7 @@ public abstract class Am extends IActivityManager.Stub {
     public void stopDelegateShellPermissionIdentity() { Probe.shell = false; Probe.only = null; }
 
     // ---- broadcasts ----
-    static class Rec { IIntentReceiver r; IntentFilter f; String perm; }
+    static class Rec { IIntentReceiver r; IntentFilter f; String perm; final int in = Realm.now(); }
     final ArrayList<Rec> recs = new ArrayList<>();
     static Intent battery() {
         Intent i = new Intent(Intent.ACTION_BATTERY_CHANGED);
@@ -121,7 +122,7 @@ public abstract class Am extends IActivityManager.Stub {
         return true;
     }
     private void give(ResolveInfo r, Intent i, int code, String data, Bundle ex, boolean turns) throws RemoteException {
-        Intent j = new Intent(i); j.setComponent(new ComponentName(r.activityInfo.packageName, r.activityInfo.name));
+        Intent j = Realm.copy(i); j.setComponent(new ComponentName(r.activityInfo.packageName, r.activityInfo.name));
         Boot.beside(r.activityInfo.applicationInfo);
         app.scheduleReceiver(j, r.activityInfo, compat(), code, data, ex, turns, 0, PROC_TOP);
     }
@@ -138,12 +139,12 @@ public abstract class Am extends IActivityManager.Stub {
                     t.who = o instanceof Rec ? ((Rec) o).r.asBinder() : app.asBinder();
                     // one that never says that it is ready does not hold up the others for ever
                     Turn x = t;
-                    new Handler(Looper.getMainLooper()).postDelayed(() -> { synchronized (turns) { if (turns.peek() != x || x.n != n) return; x.n++; } step(x); }, 10000);
-                    if (o instanceof Rec) app.scheduleRegisteredReceiver(((Rec) o).r, new Intent(t.i), t.code, t.data, t.ex, true, false, 0, PROC_TOP); else give((ResolveInfo) o, t.i, t.code, t.data, t.ex, true);
+                    new Handler(Boot.looper).postDelayed(() -> { synchronized (turns) { if (turns.peek() != x || x.n != n) return; x.n++; } step(x); }, 10000);
+                    if (o instanceof Rec) app.scheduleRegisteredReceiver(((Rec) o).r, Realm.copy(t.i), t.code, t.data, t.ex, true, false, 0, PROC_TOP); else give((ResolveInfo) o, t.i, t.code, t.data, t.ex, true);
                     return;
                 }
                 t.who = null;
-                if (t.done != null) app.scheduleRegisteredReceiver(t.done, new Intent(t.i), t.code, t.data, t.ex, false, false, 0, PROC_TOP);
+                if (t.done != null) app.scheduleRegisteredReceiver(t.done, Realm.copy(t.i), t.code, t.data, t.ex, false, false, 0, PROC_TOP);
             } catch (RemoteException e) { Log.w("tinydroid", "broadcast", e); }
             synchronized (turns) { turns.poll(); t = turns.peek(); }
         }
@@ -177,14 +178,15 @@ public abstract class Am extends IActivityManager.Stub {
     static class Bind { Intent i; IBinder b; boolean asked, got, again, off; final ArrayList<Conn> conns = new ArrayList<>(); }
     static class Conn { IServiceConnection c; int flags; }
     static class Svc extends Binder {
-        ServiceInfo info; ComponentName n; boolean started; int id, /* its notification while it is in the foreground, and as what it is there */ note, kind; final ArrayList<Bind> binds = new ArrayList<>();
+        ServiceInfo info; ComponentName n; /* its process, if it is not that of the app */ Realm in; boolean started; int id, /* its notification while it is in the foreground, and as what it is there */ note, kind; final ArrayList<Bind> binds = new ArrayList<>();
+        IApplicationThread at() { return in == null ? get().app : in.app; }
         int conns() { int k = 0; for (Bind b : binds) k += b.conns.size(); return k; }
         boolean needed() { if (started) return true; for (Bind b : binds) for (Conn c : b.conns) if ((c.flags & Context.BIND_AUTO_CREATE) != 0) return true; return false; }
         Bind bind(Intent i) { for (Bind b : binds) if (b.i.filterEquals(i)) return b; Bind b = new Bind(); b.i = new Intent(i); binds.add(b); return b; }
     }
     /** What is to be said to those who are bound: after the lock is given back, for with an executor of its own the app hears it right here. */
     private static final class Say { final IServiceConnection c; /* c null: this one stops, when all have heard it */ Svc stop; final ComponentName n; final IBinder b; final boolean dead; Say(IServiceConnection c, ComponentName n, IBinder b, boolean dead) { this.c = c; this.n = n; this.b = b; this.dead = dead; } }
-    private void say(List<Say> l) { for (Say s : l) try { if (s.c != null) s.c.connected(s.n, s.b, s.dead); else app.scheduleStopService(s.stop); } catch (RemoteException e) { } }
+    private void say(List<Say> l) { for (Say s : l) try { IApplicationThread t = s.c == null ? s.stop.at() : null; if (t != null) t.scheduleStopService(s.stop); else if (s.c != null) Realm.see(s.c).connected(s.n, Realm.see(s.b), s.dead); } catch (RemoteException e) { } }
     /** Those that run, and those that somebody waits for although nothing may start them. All that changes them has the lock of `svcs`: messages to the app wait for its queue, and
      *  a service must not be there twice, or be asked before it is made. */
     final HashMap<ComponentName, Svc> svcs = new HashMap<>(), idle = new HashMap<>();
@@ -196,16 +198,17 @@ public abstract class Am extends IActivityManager.Stub {
         v = idle.remove(n);
         if (v == null) { v = new Svc(); v.info = s; v.n = n; }
         svcs.put(n, v);
-        Boot.beside(s.applicationInfo);
-        app.scheduleCreateService(v, s, compat(), PROC_TOP);
+        v.in = Pm.get().apart(s) ? Realm.of(s.processName) : null;
+        if (v.in == null) Boot.beside(s.applicationInfo);
+        v.at().scheduleCreateService(v, s, compat(), PROC_TOP);
         for (Bind b : v.binds) ask(v, b, false);
         return v;
     }
-    private void ask(Svc s, Bind b, boolean again) throws RemoteException { if (b.asked && !again || b.conns.isEmpty()) return; b.asked = true; b.off = b.again = false; app.scheduleBindService(s, b.i, again, PROC_TOP); }
+    private void ask(Svc s, Bind b, boolean again) throws RemoteException { if (b.asked && !again || b.conns.isEmpty()) return; b.asked = true; b.off = b.again = false; s.at().scheduleBindService(s, s.in == null ? b.i : Realm.copy(b.i), again, PROC_TOP); }
     /**
-     * There is one process. A service that an app wants to have in another one (push, crash reports) works for itself there, and nobody
-     * in this one sees whether it does: it is not started. Whoever binds to it wants to talk to it, though, and gets it here. So does one that
-     * is started as a foreground service: the app promises to show it, and works with what it does (a server of its own, a player, a download).
+     * There is one process, except for an app that wants several services of a kind at once (Pm.apart). A service that an app wants to have in another one (push, crash reports) works for itself
+     * there, and nobody in this one sees whether it does: it is not started. Whoever binds to it wants to talk to it, though, and gets it here.
+     * So does one that is started as a foreground service: the app promises to show it, and works with what it does (a server of its own, a player, a download).
      */
     private final HashMap<ComponentName, Intent> put = new HashMap<>();
     public ComponentName startService(IApplicationThread c, Intent i, String type, boolean fg, String pkg, String feat, int user) {
@@ -218,8 +221,8 @@ public abstract class Am extends IActivityManager.Stub {
                 Svc s = svc(x);
                 s.started = true;
                 ArrayList<ServiceStartArgs> a = new ArrayList<>();
-                a.add(new ServiceStartArgs(false, ++s.id, 0, new Intent(i)));
-                app.scheduleServiceArgs(s, new ParceledListSlice<>(a));
+                a.add(new ServiceStartArgs(false, ++s.id, 0, Realm.copy(i)));
+                s.at().scheduleServiceArgs(s, new ParceledListSlice<>(a));
                 return s.n;
             }
         } catch (RemoteException e) { return null; }
@@ -270,7 +273,7 @@ public abstract class Am extends IActivityManager.Stub {
             Intent was = put.remove(n);
             if (was != null && s == null && (flags & Context.BIND_AUTO_CREATE) == 0) { svc(x); startService(c, was, type, false, pkg, null, user); s = svcs.get(n); }
             if (s == null && (flags & Context.BIND_AUTO_CREATE) == 0) { s = idle.get(n); if (s == null) { s = new Svc(); s.info = x; s.n = n; idle.put(n, s); } }
-            if (s == null) { if (!Pm.main(x.processName)) Log.i("tinydroid", "service of a second process runs in this one: " + n.flattenToShortString() + " in " + x.processName); s = svc(x); }
+            if (s == null) { s = svc(x); if (s.in == null && !Pm.main(x.processName)) Log.i("tinydroid", "service of a second process runs in this one: " + n.flattenToShortString() + " in " + x.processName); }
             b = s.bind(i);
             Conn k = new Conn(); k.c = conn; k.flags = flags;
             b.conns.add(k);
@@ -295,7 +298,7 @@ public abstract class Am extends IActivityManager.Stub {
                 for (int i = n - 1; i >= 0; i--) if (b.conns.get(i).c.asBinder() == c.asBinder()) b.conns.remove(i);
                 if (b.conns.size() == n) continue;
                 hit = true;
-                if (b.conns.isEmpty() && b.asked && !b.off && m == svcs) { b.off = true; b.again = false; try { app.scheduleUnbindService(s, b.i); } catch (RemoteException e) { } }
+                if (b.conns.isEmpty() && b.asked && !b.off && m == svcs) { b.off = true; b.again = false; try { s.at().scheduleUnbindService(s, b.i); } catch (RemoteException e) { } }
             }
             if (!hit) continue;
             any = true;
@@ -305,12 +308,27 @@ public abstract class Am extends IActivityManager.Stub {
         say(l);
         return any;
     }
+    /** A process of services has ended. Those who are bound hear that from what they have of it; what they still want begins again after a while. */
+    void gone(Realm r) {
+        boolean talked = false;
+        synchronized (recs) { recs.removeIf(k -> k.in == r.n); }
+        synchronized (svcs) {
+            for (Svc s : new ArrayList<>(svcs.values())) if (s.in == r) {
+                svcs.remove(s.n);
+                if (s.note != 0) Notes.remove(null, s.note, true);
+                s.note = 0; s.started = false;
+                for (Bind b : s.binds) { talked |= b.got; b.b = null; b.asked = b.got = b.again = b.off = false; }
+                if (s.conns() > 0) idle.put(s.n, s);
+            }
+        }
+        new Handler(Boot.looper).postDelayed(() -> { synchronized (svcs) { for (Svc s : new ArrayList<>(idle.values())) if (s.needed()) try { svc(s.info); } catch (RemoteException e) { } } }, talked ? 1000 : 0);
+    }
     /** The service wants to hear when somebody binds to it again; maybe somebody has done so meanwhile. */
     public void unbindFinished(IBinder t, Intent i, boolean again) { synchronized (svcs) { Svc s = (Svc) t; Bind b = s.bind(i); b.again = again; if (again && !b.conns.isEmpty() && svcs.get(s.n) == s) try { ask(s, b, true); } catch (RemoteException e) { } } }
     public IBinder peekService(Intent i, String type, String pkg) { for (ResolveInfo r : Pm.get().services(i, type, 0)) synchronized (svcs) { Svc s = svcs.get(new ComponentName(r.serviceInfo.packageName, r.serviceInfo.name)); if (s != null) for (Bind b : s.binds) if (b.got && b.i.filterEquals(i)) return b.b; } return null; }
     public List<ActivityManager.RunningServiceInfo> getServices(int max, int flags) {
         ArrayList<ActivityManager.RunningServiceInfo> l = new ArrayList<>();
-        synchronized (svcs) { for (Svc s : svcs.values()) { if (l.size() >= max) break; ActivityManager.RunningServiceInfo r = new ActivityManager.RunningServiceInfo(); r.service = s.n; r.foreground = s.note != 0; r.process = s.info.processName; r.pid = android.os.Process.myPid(); r.uid = Pm.UID; r.started = s.started; r.clientCount = s.conns(); l.add(r); } }
+        synchronized (svcs) { for (Svc s : svcs.values()) { if (l.size() >= max) break; ActivityManager.RunningServiceInfo r = new ActivityManager.RunningServiceInfo(); r.service = s.n; r.foreground = s.note != 0; r.process = s.info.processName; r.pid = Realm.pid(s.in == null ? 0 : s.in.n); r.uid = Pm.UID; r.started = s.started; r.clientCount = s.conns(); l.add(r); } }
         return l;
     }
 
@@ -379,8 +397,8 @@ public abstract class Am extends IActivityManager.Stub {
     public int checkPermissionWithToken(String p, int pid, int uid, IBinder t) { return checkPermission(p, pid, uid); }
     public int checkUriPermission(android.net.Uri u, int pid, int uid, int mode, int user, IBinder t) { return 0; }
     public void getMemoryInfo(ActivityManager.MemoryInfo m) { m.totalMem = android.os.Process.getTotalMemory(); m.availMem = android.os.Process.getFreeMemory(); m.threshold = 32 << 20; m.lowMemory = false; }
-    private ActivityManager.RunningAppProcessInfo proc() { ApplicationInfo a = Pm.get().app.applicationInfo; ActivityManager.RunningAppProcessInfo i = new ActivityManager.RunningAppProcessInfo(a.processName, android.os.Process.myPid(), new String[] { a.packageName }); i.uid = Pm.UID; i.importance = 100; i.processState = PROC_TOP; return i; }
-    public List<ActivityManager.RunningAppProcessInfo> getRunningAppProcesses() { return new ArrayList<>(Arrays.asList(proc())); }
+    private ActivityManager.RunningAppProcessInfo proc() { ApplicationInfo a = Pm.get().app.applicationInfo; ActivityManager.RunningAppProcessInfo i = new ActivityManager.RunningAppProcessInfo(a.processName, Realm.pid(0), new String[] { a.packageName }); i.uid = Pm.UID; i.importance = 100; i.processState = PROC_TOP; return i; }
+    public List<ActivityManager.RunningAppProcessInfo> getRunningAppProcesses() { ArrayList<ActivityManager.RunningAppProcessInfo> l = new ArrayList<>(Arrays.asList(proc())); for (Realm r : Realm.others()) l.add(r.info()); return l; }
     /** What `pm clear` does, asked for by the app itself: it ends with that. */
     public boolean clearApplicationUserData(String pkg, boolean keep, IPackageDataObserver o, int user) {
         if (!Pm.get().app.packageName.equals(pkg)) throw new SecurityException("PID " + android.os.Process.myPid() + " does not have permission android.permission.CLEAR_APP_USER_DATA to clear data of package " + pkg);

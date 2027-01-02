@@ -19,8 +19,21 @@ const SAFE: u64 = 3_500_000;
 const STILL: u64 = 100_000_000;
 /// How many of the last pictures say what the next ones will need
 const MANY: usize = 32;
+/// How smooth it was: the pictures of all seconds in which there was one after the other, and how many ns those were (host/src/tally.rs). A screen that rests does not count.
+#[derive(Default, Clone, Copy)]
+pub struct Smooth { at: u64, n: u32, pub pictures: u64, pub ns: u64 }
+impl Smooth {
+    fn add(&mut self, now: u64) {
+        self.n += 1;
+        let d = now.saturating_sub(self.at);
+        if d < 1_000_000_000 { return; }
+        if d < 1_250_000_000 && self.n >= 10 { self.pictures += self.n as u64; self.ns += d; }
+        (self.at, self.n) = (now, 0);
+    }
+}
 #[derive(Default)]
 pub struct Pulse {
+    pub smooth: Smooth,
     /// chosen: so many a second at most; 0: no wish
     pub rate: u32,
     /// It is for a game: that rate and no other, and no picture waits.
@@ -72,7 +85,7 @@ impl Pulse {
     /// Does something move, because somebody pushed it a moment ago or by itself, so that a pause would be seen? One picture that is late does not end it.
     /// Before the first touch nobody has pushed anything: an app that starts is not in a hurry.
     pub fn busy(&self, now: u64) -> bool { self.hand != 0 && now < self.hand + 2_500_000_000 || self.stir != 0 && now < self.stir + 1_000_000_000 }
-    pub fn set(&mut self, rate: u32, game: bool) { if (rate, game) != (self.rate, self.game) { *self = Pulse { rate: if rate == 0 { 0 } else { rate.clamp(10, 240) }, game, seen: self.seen.take(), cost: self.cost.take(), ..Default::default() }; } }
+    pub fn set(&mut self, rate: u32, game: bool) { if (rate, game) != (self.rate, self.game) { *self = Pulse { rate: if rate == 0 { 0 } else { rate.clamp(10, 240) }, game, seen: self.seen.take(), cost: self.cost.take(), smooth: self.smooth, ..Default::default() }; } }
     /// When the last picture was there
     pub fn shown(&self) -> u64 { self.last }
     /// Time between two beats, as it is now
@@ -171,6 +184,7 @@ pub fn there(vm: &mut Vm, from: u64) {
     let p = &mut vm.ext.fw.pulse;
     p.row = if now < p.last + 60_000_000 { p.row + 1 } else { 1 };
     p.last = now;
+    p.smooth.add(now);
     p.done(now);
     if p.row > 3 { p.stir = now; }
     if let Some(s) = &mut p.seen { s.push(now); }

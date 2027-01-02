@@ -48,7 +48,7 @@ abstract class Table extends ContentProvider {
         synchronized (this) {
             if (--busy > 0) return;
             synchronized (news) { if (!news.isEmpty()) { n = news.toArray(n); news.clear(); } }
-            if (h == null) h = new Handler(Looper.getMainLooper());
+            if (h == null) h = new Handler(Boot.looper);
             h.removeCallbacks(shut); h.postDelayed(shut, 8000);
         }
         for (Uri u : n) getContext().getContentResolver().notifyChange(u, null);

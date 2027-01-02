@@ -74,6 +74,10 @@ pub fn register(n: &mut Nats) {
                 t.wake_at = now.saturating_add(ns);
             }
             t.nstate = 1;
+            // a semaphore does not say who has it, but whoever comes again for the same one was too late for it
+            let (at, (who, lock)) = (vm.heap.r32(t.peer, vm.k.th_block), vm.parked_at(t.peer));
+            t.queued = lock && (who != 0 || at == t.parked);
+            t.parked = at;
             return Err(Trap::Block(Wait::Park));
         }
         t.wake_at = u64::MAX;
@@ -86,7 +90,7 @@ pub fn register(n: &mut Nats) {
         if id == 0 { let o = vm.field_off(vm.k.thread, "unparkedBeforeStart"); vm.heap.w8(a.r(1), o, 1); return Ok(0); }
         if !matches!(vm.threads.get(id as usize), Some(Some(_))) { return Ok(0); }
         let t = vm.thread(id);
-        if t.wait == Wait::Park { t.wait = Wait::None; t.wake_at = u64::MAX; t.signaled = true; if vm.next == 0 { vm.next = id; } vm.woke(id); } else { t.permit = true; }
+        if t.wait == Wait::Park { t.wait = Wait::None; t.wake_at = u64::MAX; t.signaled = true; vm.unparked(id); } else { t.permit = true; }
         Ok(0)
     });
 

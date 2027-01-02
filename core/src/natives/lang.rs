@@ -286,11 +286,13 @@ pub fn start_thread(vm: &mut Vm, peer: Ref) -> u32 {
     if vm.trace & T_THREAD != 0 { vm.log(3, "thread", &format!("start {id} {n}")); }
     let t = vm.thread(id);
     t.peer = peer;
+    t.realm = if crate::realm::common(&n) { 0 } else { vm.t().realm };
     t.nice = nice(vm.heap.r32(peer, vm.k.th_prio) as i32);
     vm.heap.w64(peer, vm.k.th_peer, id as u64);
     let run = vm.method(vm.k.thread, "run", "()V");
     let run = vm.select(vm.heap.class_of(peer), run);
     crate::interp::on_trap(vm, t, Trap::call(run, &[peer]).then(thread_exit, &[peer, 0], 1).catching());
+    vm.called(id);
     id
 }
 
@@ -616,11 +618,12 @@ pub fn register(n: &mut Nats) {
     n.n("runHeapTasks", |_, _| Err(Trap::Block(Wait::Never)));
     n.n("requestConcurrentGC", |vm, _| { vm.heap.gc_request = true; Ok(0) });
     n.n("concurrentGC", |vm, _| { vm.heap.gc_request = true; Ok(0) });
-    for s in ["registerNativeAllocation(J)V", "registerNativeAllocation(I)V", "registerNativeFree(J)V", "registerNativeFree(I)V", "notifyNativeAllocationsInternal", "nativeSetTargetHeapUtilization", "setTargetSdkVersionNative", "setDisabledCompatChangesNative",
+    for s in ["registerNativeAllocation(J)V", "registerNativeAllocation(I)V", "registerNativeFree(J)V", "registerNativeFree(I)V", "notifyNativeAllocationsInternal", "nativeSetTargetHeapUtilization", "setDisabledCompatChangesNative",
         "clampGrowthLimit", "clearGrowthLimit", "disableJitCompilation", "startJitCompilation", "startHeapTaskProcessor", "stopHeapTaskProcessor", "trimHeap", "requestHeapTrim", "updateProcessState", "registerAppInfo", "registerSensitiveThread",
         "setHiddenApiExemptions", "setHiddenApiAccessLogSamplingRate", "setDedupeHiddenApiWarnings", "setProcessPackageName", "setProcessDataDirectory", "setSystemDaemonThreadPriority", "preloadDexCaches", "notifyStartupCompleted", "bootCompleted", "resetJitCounters", "isJavaDebuggable", "isNativeDebuggable", "isCheckJniEnabled", "didPruneDalvikCache", "hasBootImageSpaces", "doNotInitializeInAot"] {
         n.n(s, |_, _| Ok(0));
     }
+    n.n("setTargetSdkVersionNative", |vm, a| { vm.ext.fw.target = a.i(1); Ok(0) });
     n.class("Ldalvik/system/VMDebug;");
     for s in ["allowHiddenApiReflectionFrom", "isDebuggerConnected", "isDebuggingEnabled", "getLoadedClassCount", "startAllocCounting", "stopAllocCounting", "getAllocCount", "resetAllocCount", "getHeapSpaceStats", "lastDebuggerActivity"] { n.n(s, |_, _| Ok(0)); }
     n.n("getVmFeatureList", |vm, _| Ok(vm.arr_strs(&[]) as u64));

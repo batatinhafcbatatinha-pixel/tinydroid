@@ -87,6 +87,8 @@ impl Bundle {
         let k = match r >> 28 { 2 => self.key(w16(self.d, o * 4 + 2 + i * 2)?, false), 4 => self.key(w32(self.d, o * 4 + 4 + i * 4)?, true), 5 => self.key(w16(self.d, self.units + o * 2 + 2 + i * 2)?, false), _ => None }?;
         std::str::from_utf8(k).ok()
     }
+    /// What is neither text nor number
+    pub fn bytes(&self, r: u32) -> Option<&'static [u8]> { let p = (r & 0xfff_ffff) as usize * 4; if r >> 28 == 1 { self.d.get(p + 4..p + 4 + w32(self.d, p)? as usize) } else { None } }
     pub fn int(&self, r: u32) -> Option<i32> { if r >> 28 == 7 { Some((r << 4) as i32 >> 4) } else { None } }
     /// A number out of a list of them
     pub fn int_at(&self, r: u32, i: usize) -> Option<i32> { if r >> 28 == 14 && i < self.len(r) { Some(w32(self.d, (r & 0xfff_ffff) as usize * 4 + 4 + i * 4)? as i32) } else { None } }

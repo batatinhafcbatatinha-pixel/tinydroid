@@ -5,6 +5,7 @@ use super::hle::*;
 use super::proc::*;
 use crate::class::*;
 use crate::heap::*;
+use crate::natives::reflect;
 use crate::vm::*;
 
 const LOCAL: u64 = 1;
@@ -27,14 +28,30 @@ fn give_back(vm: &mut Vm, h: u64, kind: u64) -> NRes {
     let i = if h & 7 == kind { place(vm, h) } else { 0 };
     if i == 0 || vm.globals[i] == 0 { vm.log(5, "jni", &format!("a reference is given back that is none: {h:#x}")); return Ok(0); }
     vm.drop_global(i as u32);
+    let n = vm.t().realm;
+    if n != 0 { vm.realms.all[n as usize].refs.remove(&h); }
     Ok(0)
 }
+/// Native code of a realm has it: when that is over somebody has to give it back
+fn noted(vm: &mut Vm, h: u64) -> u64 { let n = vm.t().realm; if n != 0 && h != 0 { vm.realms.all[n as usize].refs.insert(h); } h }
+pub fn let_go(vm: &mut Vm, h: u64) { let i = place(vm, h); if i != 0 { vm.drop_global(i as u32); } }
 pub fn deref(vm: &Vm, c: &Ctx, h: u64) -> Ref {
     let i = (h >> 3) as usize;
     match h & 7 { LOCAL => c.locals.get(i).copied().unwrap_or(0), GLOBAL => vm.globals[place(vm, h)], WEAK => { let w = vm.globals[place(vm, h)]; if w == 0 { 0 } else { vm.heap.r32(w, vm.heap.referent_off) } } _ => 0 }
 }
-/// Method and field ids point at a small record, in case somebody looks inside.
-fn mid(vm: &mut Vm, m: MethodId) -> u64 { let p = vm.proc(); if let Some(a) = p.mids.get(&m) { return *a; } let a = g_alloc(48, 16); unsafe { std::ptr::write_bytes(a as usize as *mut u8, 0, 48); } let x = vm.mth(m); w32(a, 0); w32(a + 4, x.access()); w32(a + 12, x.didx as u32); w32(a + 40, m); w32(a + 44, 0x4d49_4421); p.mids.insert(m, a); a }
+/// Method ids point at a zeroed record: 48 bytes normally, or 400 (50 qwords, 16-byte aligned) once native code has asked for Executable.artMethod.
+fn mid(vm: &mut Vm, m: MethodId) -> u64 {
+    let p = vm.proc();
+    if let Some(a) = p.mids.get(&m) { return *a; }
+    let sz = if p.art_method != 0 { 400 } else { 48 };
+    let a = g_alloc(sz, 16);
+    if a == 0 { return 0; }
+    unsafe { std::ptr::write_bytes(a as usize as *mut u8, 0, sz as usize); }
+    let x = vm.mth(m);
+    w32(a, 0); w32(a + 4, x.access()); w32(a + 12, x.didx as u32); w32(a + 40, m); w32(a + 44, 0x4d49_4421);
+    p.mids.insert(m, a);
+    a
+}
 fn mid_of(a: u64) -> Result<MethodId, Trap> { if a < 4096 || a & 15 != 0 || r32(a + 44) != 0x4d49_4421 { return Err(Trap::New("Ljava/lang/InternalError;", format!("JNI call with {a:#x}, which is no jmethodID"))); } Ok(r32(a + 40)) }
 
 pub fn setup(vm: &mut Vm) {
@@ -80,7 +97,7 @@ const ENV: u64 = 256;
 /// Native code of this thread has fallen: whoever put a table of his own there may be gone without having taken it away.
 pub(super) fn env_plain(vm: &mut Vm, c: &Ctx) { if c.env != 0 { w64(c.env, vm.proc().table); } }
 /// The thread is over. Its JNIEnv is for the next one: who still has a pointer to it finds the plain functions there, and not somebody else's memory.
-pub(super) fn env_back(vm: &mut Vm, c: &Ctx) {
+pub(crate) fn env_back(vm: &mut Vm, c: &Ctx) {
     let p = vm.proc();
     if c.env != 0 && c.env != p.env && c.of == 0 { w64(c.env, p.table); p.envs.push(c.env); }
 }
@@ -121,6 +138,18 @@ fn returned(vm: &mut Vm, st: &[u32], r: Result<u64, Ref>) -> NRes {
     }
     Ok(0)
 }
+/// The same after a constructor of String: st = the handle, which stands for the string from now on.
+fn string_made(vm: &mut Vm, st: &[u32], r: Result<u64, Ref>) -> NRes {
+    if let Ok(s) = r {
+        let (h, c) = (st[0] as u64 | (st[1] as u64) << 32, vm.ctx().unwrap());
+        match h & 7 {
+            LOCAL => if let Some(l) = c.locals.get_mut((h >> 3) as usize) { *l = s as u32; },
+            GLOBAL => { let i = place(vm, h); if i != 0 { vm.globals[i] = s as u32; } }
+            _ => {}
+        }
+    }
+    returned(vm, &[b'V' as u32, 0], r)
+}
 fn invoke(m: MethodId, a: &[u32], t: u8, o: Ref) -> NRes { Err(Trap::call(m, a).then(returned, &[t as u32, o], 2).catching().retry()) }
 /// A class of the system that is ready for use, and a new object of it for native code
 pub(super) fn ready(vm: &mut Vm, class: &str) -> Result<ClassId, Trap> { let k = vm.boot(class); let t = vm.t(); vm.ensure_init(t, k)?; Ok(k) }
@@ -139,6 +168,11 @@ fn call(vm: &mut Vm, c: &mut Ctx, t: u8, kind: u8, mode: u8) -> NRes {
     }
     let o = deref(vm, c, c.cpu.x[1]);
     if o == 0 { return Err(Trap::New("Ljava/lang/NullPointerException;", format!("JNI call on null: {}", vm.mpretty(m)))); }
+    if vm.mth(m).class == vm.k.string && vm.mth(m).flags & MF_CTOR != 0 {
+        // AllocObject and then the constructor: a string can't be filled in later, so the factory makes one, and the reference gets it, as in Android
+        let (m, h) = (crate::natives::lang::string_factory(vm, m), c.cpu.x[1]);
+        return Err(Trap::call(m, &a).then(string_made, &[h as u32, (h >> 32) as u32], 0).catching().retry());
+    }
     a.insert(0, o);
     let m = if kind == 1 { m } else { let oc = vm.heap.class_of(o); vm.select(oc, m) };
     invoke(m, &a, t, 0)
@@ -150,17 +184,37 @@ fn field(vm: &mut Vm, c: &mut Ctx, t: u8, set: bool, st: bool) -> NRes {
     let ty = f.ty();
     if set {
         let v = match t { b'L' => deref(vm, c, c.cpu.x[3]) as u64, b'F' => c.cpu.v[0][0] as u32 as u64, b'D' => c.cpu.v[0][0], b'Z' => (c.cpu.x[3] as u8 != 0) as u64, b'J' => c.cpu.x[3], b'B' => c.cpu.x[3] as i8 as i32 as u32 as u64, b'S' => c.cpu.x[3] as i16 as i32 as u32 as u64, b'C' => c.cpu.x[3] as u16 as u64, _ => c.cpu.x[3] as u32 as u64 };
-        if st { vm.static_set(f, v); } else { let o = deref(vm, c, c.cpu.x[1]); if o == 0 { return Err(Trap::New("Ljava/lang/NullPointerException;", "JNI SetField on null".into())); } vm.store(o, f.off(), ty, v); }
+        if st { vm.static_set(f, v); return Ok(0); }
+        let o = deref(vm, c, c.cpu.x[1]);
+        if o == 0 { return Err(Trap::New("Ljava/lang/NullPointerException;", "JNI SetField on null".into())); }
+        if t == b'J' && c.cpu.x[2] == vm.proc().art_method {
+            // Only accept ids previously issued by mid(), without dereferencing arbitrary caller values.
+            if let Some(m) = vm.proc().mids.iter().find(|(_, a)| **a == v).map(|(m, _)| *m) {
+                if m < vm.methods.len() { vm.store(o, f.off(), ty, m as u64 + 1); }
+            } else {
+                vm.log(5, "jni", &format!("ignoring SetLongField on Executable.artMethod with unknown id {v:#x}"));
+            }
+            return Ok(0);
+        }
+        vm.store(o, f.off(), ty, v);
         return Ok(0);
     }
     let v = if st { vm.static_get(f) } else { let o = deref(vm, c, c.cpu.x[1]); if o == 0 { return Err(Trap::New("Ljava/lang/NullPointerException;", "JNI GetField on null".into())); } vm.load(o, f.off(), ty) };
     if t == b'J' && !st && v != 0 && c.cpu.x[2] == vm.proc().path { crate::fw::graphics::path(v as i64).show(); }
+    if t == b'J' && !st && v != 0 && c.cpu.x[2] == vm.proc().art_method && v - 1 < vm.methods.len() as u64 {
+        return Ok(mid(vm, (v - 1) as MethodId));
+    }
     Ok(match t { b'L' => local(c, v as u32), b'F' | b'D' => { c.cpu.v[0] = [v, 0]; v } b'I' | b'B' | b'S' => v as i32 as i64 as u64, _ => v })
 }
 fn loader_here(vm: &mut Vm, c: &Ctx) -> u32 {
     // the loader of the innermost Java method that called native code
     for f in c.frames.iter().rev() { match &f.kind { FrameKind::Jni(_, m) => return vm.cls(vm.mth(*m).class).loader(), FrameKind::Host(_, st) => if st.len() > 1 && st[0] == 0x4c4f_4144 { return st[1] as u32; } } }
     0
+}
+fn note_field(vm: &mut Vm, k: ClassId, f: Field) {
+    let n = vm.fname(f);
+    if n == b"mNativePath" && vm.cls(k).desc() == b"Landroid/graphics/Path;" { vm.proc().path = f.raw(); }
+    if n == b"artMethod" && !f.is_static() && f.ty() == b'J' && matches!(vm.cls(k).desc(), b"Ljava/lang/reflect/Executable;" | b"Ljava/lang/reflect/Method;" | b"Ljava/lang/reflect/Constructor;") { vm.proc().art_method = f.raw(); }
 }
 fn member(vm: &mut Vm, c: &mut Ctx, st: bool, method: bool) -> NRes {
     let k = cls(vm, c, c.cpu.x[1])?;
@@ -172,13 +226,33 @@ fn member(vm: &mut Vm, c: &mut Ctx, st: bool, method: bool) -> NRes {
         let e = format!("no {} method \"{}.{n}{s}\"", if st { "static" } else { "non-static" }, vm.cls(k).name());
         return raise(vm, c, "Ljava/lang/NoSuchMethodError;", e);
     }
-    match vm.find_field(k, n.as_bytes(), Some(s.as_bytes())) { Some(f) if f.is_static() == st => { if n == "mNativePath" && vm.cls(k).desc() == b"Landroid/graphics/Path;" { vm.proc().path = f.raw(); } Ok(f.raw()) } _ => { let e = format!("no \"{s}\" field \"{n}\" in class \"{}\"", vm.cls(k).name()); raise(vm, c, "Ljava/lang/NoSuchFieldError;", e) } }
+    match vm.find_field(k, n.as_bytes(), Some(s.as_bytes())) { Some(f) if f.is_static() == st => { note_field(vm, k, f); Ok(f.raw()) } _ => { let e = format!("no \"{s}\" field \"{n}\" in class \"{}\"", vm.cls(k).name()); raise(vm, c, "Ljava/lang/NoSuchFieldError;", e) } }
 }
 fn esz(t: u8) -> u32 { match t { b'Z' | b'B' => 0, b'C' | b'S' => 1, b'I' | b'F' => 2, _ => 3 } }
 fn arr(vm: &Vm, c: &Ctx, i: usize) -> Result<Ref, Trap> { let r = deref(vm, c, c.cpu.x[i]); if r == 0 { Err(Trap::New("Ljava/lang/NullPointerException;", "JNI array is null".into())) } else { Ok(r) } }
 fn alen(vm: &Vm, r: Ref) -> (u32, u32) { let k = vm.heap.class_of(r); let s = vm.heap.layouts[k as usize].shift as u32; (vm.heap.len(r), s) }
-fn copy_out(vm: &mut Vm, c: &mut Ctx, copied: usize) -> NRes { let r = arr(vm, c, 1)?; let (n, s) = alen(vm, r); let b = (n as u64) << s; let p = g_alloc(b + 8, 16); unsafe { std::ptr::copy_nonoverlapping(vm.heap.ptr(r).add(8), p as usize as *mut u8, b as usize); } if c.cpu.x[copied] != 0 { unsafe { *(c.cpu.x[copied] as usize as *mut u8) = 1; } } Ok(p) }
-fn copy_in(vm: &mut Vm, c: &mut Ctx) -> NRes { let r = arr(vm, c, 1)?; let (n, s) = alen(vm, r); let (p, mode) = (c.cpu.x[2], c.cpu.x[3] as u32); if mode != 2 { unsafe { std::ptr::copy_nonoverlapping(p as usize as *const u8, vm.heap.ptr(r).add(8), (n as usize) << s); } } if mode != 1 { g_free(p); } Ok(0) }
+/// The elements of an array that never moves. Native code gets those themselves and no copy, as on Android, where a large array does not move either: some hold on to the address
+/// and write every picture there without ever giving it back.
+fn itself(vm: &Vm, r: Ref) -> Option<u64> { if vm.heap.fixed(r) { Some(vm.heap.ptr(r) as u64 + 8) } else { None } }
+fn copy_out(vm: &mut Vm, c: &mut Ctx) -> NRes {
+    let r = arr(vm, c, 1)?;
+    let (own, copied) = (itself(vm, r), c.cpu.x[2]);
+    if copied != 0 { unsafe { *(copied as usize as *mut u8) = own.is_none() as u8; } }
+    if let Some(p) = own { return Ok(p); }
+    let (n, s) = alen(vm, r);
+    let b = (n as u64) << s;
+    let p = g_alloc(b + 8, 16);
+    unsafe { std::ptr::copy_nonoverlapping(vm.heap.ptr(r).add(8), p as usize as *mut u8, b as usize); }
+    Ok(p)
+}
+fn copy_in(vm: &mut Vm, c: &mut Ctx) -> NRes {
+    let r = arr(vm, c, 1)?;
+    let ((n, s), p, mode) = (alen(vm, r), c.cpu.x[2], c.cpu.x[3] as u32);
+    if itself(vm, r) == Some(p) { return Ok(0); }
+    if mode != 2 { unsafe { std::ptr::copy_nonoverlapping(p as usize as *const u8, vm.heap.ptr(r).add(8), (n as usize) << s); } }
+    if mode != 1 { g_free(p); }
+    Ok(0)
+}
 /// A small array that native code got with GetPrimitiveArrayCritical and has given back. In Android that is the array itself and no copy, and there are
 /// libraries that write their answer into it after giving it back (xz-java in SDL ports). What they write until they return or call Java still arrives.
 pub struct Late { pub array: Ref, at: u64, was: Box<[u8]> }
@@ -188,7 +262,7 @@ fn released(vm: &mut Vm, c: &mut Ctx) -> NRes {
     let r = arr(vm, c, 1)?;
     let (n, s) = alen(vm, r);
     let (at, mode, b) = (c.cpu.x[2], c.cpu.x[3] as u32, (n as usize) << s);
-    if mode != 0 || b == 0 || b > LATE.0 { return copy_in(vm, c); }
+    if mode != 0 || b == 0 || b > LATE.0 || itself(vm, r) == Some(at) { return copy_in(vm, c); }
     let was: Box<[u8]> = unsafe { std::slice::from_raw_parts(at as usize as *const u8, b) }.into();
     unsafe { std::ptr::copy_nonoverlapping(was.as_ptr(), vm.heap.ptr(r).add(8), b); }
     if c.late.len() == LATE.1 { let l = c.late.remove(0); arrive(vm, l); }
@@ -268,10 +342,10 @@ pub fn functions(r: &mut dyn Table) {
         let m = vm.mirror(k);
         Ok(local(c, m))
     });
-    r.f("FromReflectedMethod", |vm, c| { let o = deref(vm, c, x!(c, 1)); let m = crate::natives::reflect::method_of(vm, o); Ok(mid(vm, m)) });
-    r.f("FromReflectedField", |vm, c| { let o = deref(vm, c, x!(c, 1)); Ok(crate::natives::reflect::field_of(vm, o).raw()) });
-    r.f("ToReflectedMethod", |vm, c| { let m = mid_of(x!(c, 2))?; let o = crate::natives::reflect::method_obj(vm, m); Ok(local(c, o)) });
-    r.f("ToReflectedField", |vm, c| { let Some(f) = fid(vm, x!(c, 2)) else { return Ok(0) }; let o = crate::natives::reflect::field_obj(vm, f)?; Ok(local(c, o)) });
+    r.f("FromReflectedMethod", |vm, c| { let o = deref(vm, c, x!(c, 1)); let m = reflect::method_of(vm, o); Ok(mid(vm, m)) });
+    r.f("FromReflectedField", |vm, c| { let o = deref(vm, c, x!(c, 1)); let f = reflect::field_of(vm, o); note_field(vm, f.class(), f); Ok(f.raw()) });
+    r.f("ToReflectedMethod", |vm, c| { let m = mid_of(x!(c, 2))?; let o = reflect::method_obj(vm, m); Ok(local(c, o)) });
+    r.f("ToReflectedField", |vm, c| { let Some(f) = fid(vm, x!(c, 2)) else { return Ok(0) }; let o = reflect::field_obj(vm, f)?; Ok(local(c, o)) });
     r.f("GetSuperclass", |vm, c| { let k = cls(vm, c, x!(c, 1))?; let s = vm.cls(k).sup; if s == NONE || vm.cls(k).is_interface() { return Ok(0); } let m = vm.mirror(s); Ok(local(c, m)) });
     r.f("IsAssignableFrom", |vm, c| { let (a, b) = (cls(vm, c, x!(c, 1))?, cls(vm, c, x!(c, 2))?); Ok(vm.instance_of(a, b) as u64) });
     r.f("Throw", |vm, c| { c.exc = deref(vm, c, x!(c, 1)); Ok(0) });
@@ -293,7 +367,7 @@ pub fn functions(r: &mut dyn Table) {
     r.f("FatalError", |vm, c| { let s = unsafe { cstr(x!(c, 1)) }; vm.log(7, "jni", &s); Err(Trap::New("Ljava/lang/InternalError;", format!("JNI FatalError: {s}"))) });
     r.f("PushLocalFrame", |_, c| { let n = c.locals.len() as u32; c.marks.push(n); Ok(0) });
     r.f("PopLocalFrame", |vm, c| { let r = deref(vm, c, x!(c, 1)); if let Some(n) = c.marks.pop() { c.locals.truncate(n as usize); } Ok(local(c, r)) });
-    r.f("NewGlobalRef", |vm, c| { let r = deref(vm, c, x!(c, 1)); Ok(global(vm, r)) });
+    r.f("NewGlobalRef", |vm, c| { let r = deref(vm, c, x!(c, 1)); let h = global(vm, r); Ok(noted(vm, h)) });
     r.f("DeleteGlobalRef", |vm, c| give_back(vm, x!(c, 1), GLOBAL));
     r.f("DeleteLocalRef", |_, c| { let h = x!(c, 1); let i = (h >> 3) as usize; if h & 7 == LOCAL && i < c.locals.len() { c.locals[i] = 0; let base = c.frames.last().map_or(1, |f| f.locals).max(c.marks.last().copied().unwrap_or(0) as usize); while c.locals.len() > base && *c.locals.last().unwrap() == 0 { c.locals.pop(); } } Ok(0) });
     r.f("IsSameObject", |vm, c| Ok((deref(vm, c, x!(c, 1)) == deref(vm, c, x!(c, 2))) as u64));
@@ -305,7 +379,7 @@ pub fn functions(r: &mut dyn Table) {
         let k = vm.boot("Ljava/lang/ref/WeakReference;");
         let w = vm.heap.new_obj(k);
         let m = vm.method(k, "<init>", "(Ljava/lang/Object;)V");
-        Err(Trap::call(m, &[w, r]).then(|vm, st, _| { let c = vm.ctx().unwrap(); let g = held(vm, st[0], WEAK); c.cpu.w(0, g); Ok(0) }, &[w], 1).catching().retry())
+        Err(Trap::call(m, &[w, r]).then(|vm, st, _| { let c = vm.ctx().unwrap(); let g = held(vm, st[0], WEAK); c.cpu.w(0, noted(vm, g)); Ok(0) }, &[w], 1).catching().retry())
     });
     r.f("DeleteWeakGlobalRef", |vm, c| give_back(vm, x!(c, 1), WEAK));
     r.f("GetObjectRefType", |vm, c| Ok(if deref(vm, c, x!(c, 1)) == 0 { 0 } else { x!(c, 1) & 7 }));
@@ -354,7 +428,7 @@ pub fn functions(r: &mut dyn Table) {
         r.f($a, |vm, c| field(vm, c, $t, false, false)); r.f($b, |vm, c| field(vm, c, $t, true, false)); r.f($c, |vm, c| field(vm, c, $t, false, true)); r.f($d, |vm, c| field(vm, c, $t, true, true));
         if $t != b'L' {
             r.f($n, |vm, c| { let n = c.cpu.x[1] as i32; if n < 0 { return raise(vm, c, "Ljava/lang/NegativeArraySizeException;", n.to_string()); } let _ = esz($t); let e = vm.k.prims[Vm::prim_index($t)]; let k = vm.array_of(e); let o = vm.new_array(k, n as u32)?; Ok(local(c, o)) });
-            r.f($ge, |vm, c| copy_out(vm, c, 2)); r.f($re, |vm, c| copy_in(vm, c)); r.f($gr, |vm, c| region(vm, c, false)); r.f($sr, |vm, c| region(vm, c, true));
+            r.f($ge, |vm, c| copy_out(vm, c)); r.f($re, |vm, c| copy_in(vm, c)); r.f($gr, |vm, c| region(vm, c, false)); r.f($sr, |vm, c| region(vm, c, true));
         } )* } }
     fields! {
         b'L' "GetL" "SetL" "GetsL" "SetsL" "" "" "" "" ""
@@ -367,7 +441,7 @@ pub fn functions(r: &mut dyn Table) {
         b'F' "GetF" "SetF" "GetsF" "SetsF" "NewArrF" "GetElemsF" "RelElemsF" "GetRegF" "SetRegF"
         b'D' "GetD" "SetD" "GetsD" "SetsD" "NewArrD" "GetElemsD" "RelElemsD" "GetRegD" "SetRegD"
     }
-    r.f("GetPrimitiveArrayCritical", |vm, c| { settle(vm, c); copy_out(vm, c, 2) });
+    r.f("GetPrimitiveArrayCritical", |vm, c| { settle(vm, c); copy_out(vm, c) });
     r.f("ReleasePrimitiveArrayCritical", released);
     r.f("GetArrayLength", |vm, c| { let a = arr(vm, c, 1)?; Ok(vm.heap.len(a) as u64) });
     r.f("NewObjectArray", |vm, c| { let k = cls(vm, c, x!(c, 2))?; let n = x!(c, 1) as i32; if n < 0 { return raise(vm, c, "Ljava/lang/NegativeArraySizeException;", n.to_string()); } let init = deref(vm, c, x!(c, 3)); let a = vm.array_of(k); let o = vm.new_array(a, n as u32)?; if init != 0 { for i in 0..n as u32 { vm.heap.aset(o, i, init); } } Ok(local(c, o)) });
@@ -395,7 +469,7 @@ pub fn functions(r: &mut dyn Table) {
             let (n, s, f) = unsafe { (cstr(r64(e)), cstr(r64(e + 8)), r64(e + 16)) };
             let s = s.strip_prefix('!').unwrap_or(&s).to_string();
             match vm.find_method_sig(k, Vm::sig_of(&n, &s)) {
-                Some(m) if vm.mth(m).access() & ACC_NATIVE != 0 => { vm.proc().natives.insert(m, f); if vm.cls(k).loader() != 0 { vm.mth(m).nat = 0; } }
+                Some(m) if vm.mth(m).access() & ACC_NATIVE != 0 => { let f = f | reflect::critical(vm, m) as u64; vm.proc().natives.insert(m, f); if vm.cls(k).loader() != 0 { vm.mth(m).nat = 0; } }
                 _ => { let e = format!("Failed to register native method {}.{n}{s}", vm.cls(k).name()); vm.log(5, "jni", &e); return raise(vm, c, "Ljava/lang/NoSuchMethodError;", e); }
             }
         }
@@ -428,12 +502,14 @@ fn dynamic(base: u64) -> impl Iterator<Item = (u64, u64)> {
     (0..).map(move |i| if at == 0 { (0, 0) } else { (r64(at + i * 16), r64(at + i * 16 + 8)) }).take_while(|x| x.0 != 0)
 }
 /// This library, and those of the app that it needs, and those that these need
-fn needed(vm: &mut Vm, base: u64) -> Vec<u64> {
+fn needed(vm: &mut Vm, base: u64, realm: u16) -> Vec<u64> {
     let names = |b: u64, tag: u64| -> Vec<String> { let s = dynamic(b).find(|x| x.0 == 5).map_or(0, |x| x.1); dynamic(b).filter(|x| x.0 == tag).map(|x| unsafe { cstr(b + s + x.1) }).collect() };
-    // somebody may look at such a file without loading it: then its dynamic section is not where it says
     let maps = &vm.proc().maps;
-    let loaded = |b: u64, f: &str| { let d = section(b); let mine = |k: i32| maps.iter().any(|m| m.2 == f && m.4 & k != 0 && (k == 4 && m.0 >= b || m.0 <= d && d < m.1)); mine(1) && mine(4) };
-    let there: Vec<(String, u64)> = maps.iter().filter(|m| m.2.starts_with("/data/") && m.4 & 1 != 0 && r32(m.0) == 0x464c_457f && loaded(m.0, &m.2))
+    // (files without code are not even looked at: a database may have become shorter than what is mapped of it)
+    let code = |b: u64, f: &str| maps.iter().any(|m| m.2 == f && m.4 & 4 != 0 && m.0 >= b);
+    // somebody may look at such a file without loading it: then its dynamic section is not where it says
+    let loaded = |b: u64, f: &str| { let d = section(b); maps.iter().any(|m| m.2 == f && m.4 & 1 != 0 && m.0 <= d && d < m.1) };
+    let there: Vec<(String, u64)> = maps.iter().filter(|m| m.5 == realm && m.2.starts_with("/data/") && m.4 & 1 != 0 && code(m.0, &m.2) && r32(m.0) == 0x464c_457f && loaded(m.0, &m.2))
         .map(|m| (names(m.0, 14).pop().unwrap_or_else(|| m.2.rsplit('/').next().unwrap_or("").to_string()), m.0)).collect();
     let (mut l, mut i) = (vec![base], 0);
     while i < l.len() { for n in names(l[i], 1) { if let Some(x) = there.iter().find(|x| x.0 == n) { if !l.contains(&x.1) { l.push(x.1); } } } i += 1; }
@@ -484,12 +560,15 @@ pub fn call_native(vm: &mut Vm, m: MethodId, a: A) -> Option<NRes> {
             let mut l = n.clone() + "__";
             let d = vm.mdesc(m);
             mangle(&d[1..d.iter().position(|c| *c == b')').unwrap()], &mut l);
-            let p = vm.proc();
-            let f = p.libs.iter().rev().map(|x| x.1).chain(p.near.iter().copied()).find_map(|b| lookup(b, &n).or_else(|| lookup(b, &l)))?;
+            // (those of the system are the same for all)
+            let (p, realm) = (vm.proc(), if k.loader() == 0 { 0 } else { vm.t().realm });
+            let f = p.libs.iter().rev().filter(|x| x.2 == realm).map(|x| x.1).chain(p.near.iter().filter(|x| x.1 == realm).map(|x| x.0)).find_map(|b| lookup(b, &n).or_else(|| lookup(b, &l)))?;
+            let f = f | reflect::critical(vm, m) as u64;
             vm.proc().natives.insert(m, f);
             f
         }
     };
+    let (f, bare) = (f & !1, f & 1 != 0);
     let c = match attach(vm) { Ok(c) => c, Err(t) => return Some(Err(t)) };
     if vm.trace & T_JNI != 0 { let s = vm.mpretty(m); let w = locate(vm, f); vm.log(3, "jni", &format!("native {s} -> {w}")); }
     // environment, receiver, then the arguments by the procedure call standard
@@ -498,7 +577,7 @@ pub fn call_native(vm: &mut Vm, m: MethodId, a: A) -> Option<NRes> {
     let st = vm.mth(m).access() & ACC_STATIC != 0;
     let mut i = 0;
     let recv = if st { vm.mirror(vm.mth(m).class) } else { i = 1; a.r(0) };
-    let (mut gp, mut fpv, mut stk) = (vec![env(vm, c), local(c, recv)], vec![], vec![]);
+    let (mut gp, mut fpv, mut stk) = (if bare { vec![] } else { vec![env(vm, c), local(c, recv)] }, vec![], vec![]);
     for t in &sh[1..] {
         let v = match t { b'J' | b'D' => { i += 2; a.j(i - 2) as u64 } b'L' | b'[' => { i += 1; local(c, a.r(i - 1)) } b'F' => { i += 1; a.u(i - 1) as u64 } _ => { i += 1; a.i(i - 1) as i64 as u64 } };
         if matches!(t, b'F' | b'D') { if fpv.len() < 8 { fpv.push(v) } else { stk.push(v) } } else if gp.len() < 8 { gp.push(v) } else { stk.push(v) }
@@ -518,18 +597,69 @@ fn open(vm: &mut Vm, path: &str, loader: u32) -> NRes {
     if let Err(e) = start(vm) { vm.log(6, "native", &e); return Ok(vm.str_new(&e) as u64); }
     let fp = vm.t().fp;
     if let Some(c) = vm.ctx() { if c.frames.last().map_or(false, |f| f.vmfp == fp) { return pump(vm, SLICE); } }
-    if vm.proc().libs.iter().any(|l| l.0 == path) { return Ok(0); }
-    let real = path.to_string();
+    let realm = if loader == 0 { 0 } else { vm.t().realm };
+    if vm.proc().libs.iter().any(|l| l.0 == path && l.2 == realm) { return Ok(0); }
     let dl = match lookup_dl(vm) { Some(d) => d, None => return Ok(vm.str_new("no dlopen") as u64) };
-    let p = g_alloc(real.len() as u64 + 1 + path.len() as u64 + 1, 16);
-    unsafe { std::ptr::copy_nonoverlapping(real.as_ptr(), p as usize as *mut u8, real.len()); *((p + real.len() as u64) as usize as *mut u8) = 0; }
-    let q = p + real.len() as u64 + 1;
-    unsafe { std::ptr::copy_nonoverlapping(path.as_ptr(), q as usize as *mut u8, path.len()); *((q + path.len() as u64) as usize as *mut u8) = 0; }
     vm.log(4, "native", &format!("dlopen {path}"));
-    super::proc::call(vm, dl.0, &[p, 2], opened, &[0x4c4f_4144, loader as u64, p, q, dl.1])
+    let p = wish(path, 0);
+    let st = [0x4c4f_4144, loader as u64, p, dl.1, realm as u64];
+    if realm == 0 { super::proc::call(vm, dl.0, &[p + EXT, 2], opened, &st) } else if vm.realms.all[realm as usize].space == 0 { space(vm, st, dl.0) } else { within(vm, &st, dl.0) }
+}
+/// The library of `st`, for a realm that has its namespace. `by`: an address in one of the system
+fn within(vm: &mut Vm, st: &[u64], by: u64) -> NRes {
+    let (p, open) = (st[2], in_linker(vm, "dlopen_ext")?);
+    w64(p, 0x200);
+    w64(p + 40, vm.realms.all[st[4] as usize].space);
+    super::proc::call(vm, open, &[p + EXT, 2, p, by], opened, &st[..5])
+}
+const EXT: u64 = 48;
+/// What android_dlopen_ext wants to know, and behind that the path
+fn wish(path: &str, space: u64) -> u64 {
+    let p = g_alloc(EXT + path.len() as u64 + 1, 16);
+    sl(p, EXT).fill(0);
+    if space != 0 { w64(p, 0x200); w64(p + 40, space); }
+    text(p + EXT, path);
+    p
+}
+fn text(p: u64, s: &str) { let b = sl(p, s.len() as u64 + 1); b[..s.len()].copy_from_slice(s.as_bytes()); b[s.len()] = 0; }
+fn in_linker(vm: &mut Vm, name: &str) -> Result<u64, Trap> {
+    let b = vm.proc().maps.iter().filter(|m| m.2.ends_with("/linker64")).map(|m| m.0).min().unwrap_or(0);
+    lookup(b, &format!("__loader_android_{name}")).ok_or_else(|| Trap::New("Ljava/lang/UnsatisfiedLinkError;", format!("the linker has no {name}")))
+}
+/// The libraries of a realm lie beside those of the app, also where they come out of the same files. The linker keeps them apart: each realm is a namespace, which has
+/// only the libraries of the system in common with the others. Here it is made, and then the library of `st` goes on. Each step may have to wait for somebody who has the linker.
+fn space(vm: &mut Vm, st: [u64; 5], by: u64) -> NRes {
+    let dirs = super::proc::places(vm);
+    // (what the app has itself under such a name it has twice, too)
+    let own: Vec<String> = dirs.split(':').flat_map(|d| vm.ext.files.list(d).unwrap_or_default()).collect();
+    let mut l: Vec<String> = vm.ext.files.fs.list("/system/lib64").unwrap_or_default().into_iter().filter(|n| n.ends_with(".so") && !own.contains(n)).collect();
+    l.push("libandroidicu.so".into());
+    let (l, name) = (l.join(":"), format!("realm{}", st[4]));
+    let p = g_alloc((l.len() + dirs.len() + name.len() + 3) as u64, 16);
+    let (d, n) = (p + l.len() as u64 + 1, p + (l.len() + dirs.len()) as u64 + 2);
+    for (p, s) in [(p, &l), (d, &dirs), (n, &name)] { text(p, s); }
+    let new = in_linker(vm, "create_namespace")?;
+    super::proc::call(vm, new, &[n, 0, d, 0, 0, 0, by], |vm, x, st| {
+        if x == 0 { return Ok(vm.str_new("no namespace") as u64); }
+        let link = in_linker(vm, "link_namespaces")?;
+        super::proc::call(vm, link, &[x, 0, st[6]], |vm, _, st| {
+            g_free(st[6]);
+            // its first library: those that come later find the keys of threads there
+            let (p, open) = (wish(super::own::FILE, st[7]), in_linker(vm, "dlopen_ext")?);
+            super::proc::call(vm, open, &[p + EXT, 0x102, p, st[5]], |vm, h, st| {
+                g_free(st[6]);
+                let realm = st[4] as u16;
+                let at = begin_of(vm, super::own::FILE, realm);
+                if h == 0 || at == 0 { return Ok(vm.str_new("no keys for threads") as u64); }
+                super::own::begin(vm, realm, at)?;
+                vm.realms.all[realm as usize].space = st[7];
+                within(vm, st, st[5])
+            }, &[&st[..6], &[p, st[7]]].concat())
+        }, &[st, &[x]].concat())
+    }, &[&st[..], &[by, p]].concat())
 }
 /// The address of a library that was loaded from this path. It may lead into an APK, a.apk!/lib/arm64-v8a/x.so: then that file is mapped, from where it has the library on.
-fn begin_of(vm: &mut Vm, path: &str) -> u64 {
+fn begin_of(vm: &mut Vm, path: &str, realm: u16) -> u64 {
     let (file, off) = match path.split_once("!/") {
         Some((z, n)) => {
             let Some(d) = vm.ext.files.map_file(z) else { return 0 };
@@ -540,23 +670,23 @@ fn begin_of(vm: &mut Vm, path: &str) -> u64 {
         }
         None => (path, None),
     };
-    vm.proc().maps.iter().filter(|m| m.2 == file && off.map_or(true, |o| m.3 == o)).map(|m| m.0).min().unwrap_or(0)
+    vm.proc().maps.iter().filter(|m| m.2 == file && off.map_or(true, |o| m.3 == o)).min_by_key(|m| (m.5 != realm, m.0)).map_or(0, |m| m.0)
 }
 fn lookup_dl(vm: &mut Vm) -> Option<(u64, u64)> {
     let b = vm.proc().maps.iter().filter(|m| m.2.ends_with("/libdl.so")).map(|m| m.0).min()?;
     Some((lookup(b, "dlopen")?, lookup(b, "dlerror")?))
 }
 fn opened(vm: &mut Vm, h: u64, st: &[u64]) -> NRes {
-    if h == 0 { return super::proc::call(vm, st[4], &[], |vm, e, _| { let s = unsafe { cstr(e) }; vm.log(5, "native", &format!("dlopen failed: {s}")); Ok(vm.str_new(&s) as u64) }, &[0]); }
-    let (real, path) = unsafe { (cstr(st[2]), cstr(st[3])) };
+    let (path, realm) = (unsafe { cstr(st[2] + EXT) }, st[4] as u16);
     g_free(st[2]);
-    let base = begin_of(vm, &real);
-    if base == 0 { vm.log(5, "native", &format!("{real} was loaded, but nobody knows where to")); return Ok(0); }
-    vm.proc().libs.push((path, base));
+    if h == 0 { return super::proc::call(vm, st[3], &[], |vm, e, _| { let s = unsafe { cstr(e) }; vm.log(5, "native", &format!("dlopen failed: {s}")); Ok(vm.str_new(&s) as u64) }, &[0]); }
+    let base = begin_of(vm, &path, realm);
+    if base == 0 { vm.log(5, "native", &format!("{path} was loaded, but nobody knows where to")); return Ok(0); }
+    vm.proc().libs.push((path, base, realm));
     // dlsym looks into what a library needs, too: some apps have small ones in front of a big one
-    let all = needed(vm, base);
+    let all = needed(vm, base, realm);
     let near = &mut vm.proc().near;
-    for b in &all[1..] { if !near.contains(b) { near.push(*b); } }
+    for b in &all[1..] { if !near.contains(&(*b, realm)) { near.push((*b, realm)); } }
     match all.iter().find_map(|b| lookup(*b, "JNI_OnLoad")) {
         Some(f) => { let j = vm.proc().jvm; super::proc::call(vm, f, &[j, 0], |vm, v, _| {
             let c = vm.ctx().unwrap();

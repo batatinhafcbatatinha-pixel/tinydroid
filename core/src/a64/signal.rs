@@ -14,7 +14,9 @@ pub const SEGV: u32 = 11;
 const SIZE: u64 = 128 + 464 + 4096;
 const REGS: u64 = 128 + 176;
 
-fn handler(vm: &mut Vm, sig: u32) -> Option<[u64; 4]> { vm.proc().sigs.get(&sig).copied().filter(|h| h[0] > 1) }
+/// Where the table has what is to be done about `sig`: a process that a service has for itself (realm.rs) has set up its own
+pub fn key(vm: &Vm, sig: u32) -> u32 { if vm.cur.is_null() { sig } else { sig | (vm.t().realm as u32) << 8 } }
+fn handler(vm: &mut Vm, sig: u32) -> Option<[u64; 4]> { let k = key(vm, sig); vm.proc().sigs.get(&k).copied().filter(|h| h[0] > 1) }
 /// The last error that a handler of the app has looked at, how often in a row nothing had changed when it came back, since when,
 /// and how far the thread had got then
 #[derive(Clone, Copy, Default)]
@@ -40,13 +42,21 @@ const SVC: u32 = 0xd400_0001;
 /// Is this thread in the middle of system call `nr`?
 fn within(c: &Ctx, nr: u64) -> bool { c.pend != Pend::None && r32(c.cpu.pc) == SVC && c.cpu.x[8] == nr }
 /// Signals that are waiting for this thread, which is about to go on.
+/// Does this end a program that has said nothing about it? An app hears only what it wants to hear.
+fn fatal(vm: &mut Vm, sig: u32) -> bool { let p = vm.proc(); !p.exe.is_empty() && matches!(sig, 1..=3 | 9 | 10 | 12..=15) && p.sigs.get(&sig).is_none_or(|h| h[0] == 0) }
+/// The system call that ends whoever runs by a signal: this and its number. Nobody else has it.
+pub const FALL: u64 = 1000;
 pub fn pending(vm: &mut Vm, c: &mut Ctx) {
     let p = c.sigpend & !c.sigmask;
     // a call that has got its answer hands it out first, or the handler's own calls would take it
     if p == 0 || c.pend == Pend::Futex(true) { return; }
     let sig = p.trailing_zeros() + 1;
     c.sigpend &= !(1 << (sig - 1));
-    let Some(h) = handler(vm, sig) else { return };
+    let Some(h) = handler(vm, sig) else {
+        // as if it had asked for its end itself
+        if fatal(vm, sig) { (c.cpu.x[8], c.cpu.pc, c.pend) = (FALL + sig as u64, vm.proc().sigret + 4, Pend::None); }
+        return
+    };
     let was = std::mem::replace(&mut c.pend, Pend::None);
     if was != Pend::None && r32(c.cpu.pc) == SVC {
         // a system call that waits begins again after the handler or ends here
@@ -65,21 +75,24 @@ pub fn pending(vm: &mut Vm, c: &mut Ctx) {
         if was != Pend::None { c.held.push((c.cpu.sp, was)); }
     }
 }
+/// Those that nobody wants to hear, one bit each. They stay so for whatever is started
+pub fn deaf(vm: &mut Vm) -> u64 { let of = key(vm, 0); vm.proc().sigs.iter().filter(|s| s.1[0] == 1 && (of + 1..=of + 64).contains(s.0)).fold(0, |m, s| m | 1 << (s.0 - of - 1)) }
 /// Nobody wants to hear this signal from now on: Linux forgets one that is on its way, too.
 pub fn forget(vm: &mut Vm, sig: u32) { for c in vm.proc().ctx.values_mut() { c.sigpend &= !(1 << (sig - 1)); } }
 /// A signal for thread `t` from thread `me`, which runs, or from nobody (0). False if nobody handles it.
 pub fn send(vm: &mut Vm, me: u32, t: u32, sig: u32) -> bool {
     let bit = 1u64 << (sig - 1);
-    let hears = handler(vm, sig).is_some();
+    let hears = handler(vm, sig).is_some() || fatal(vm, sig);
     let Some(c) = vm.proc().ctx.get_mut(&t) else { return false };
     if c.deputy != 0 && t != me { let d = c.deputy; return send(vm, me, d, sig); }
     let waited = within(c, 137) && r64(c.cpu.x[0]) & bit != 0;
-    let free = c.sigmask & bit == 0;
+    let (free, program) = (c.sigmask & bit == 0, !vm.proc().exe.is_empty());
     if free && !hears && !waited { return false; }
     c.sigpend |= bit;
     if t == me || !free && !waited { return true; }
     let Some(Some(x)) = vm.threads.get(t as usize) else { return true };
-    if c.frames.last().map_or(false, |f| f.vmfp == x.fp) {
+    // (a program is always in native code)
+    if program || c.frames.last().map_or(false, |f| f.vmfp == x.fp) {
         // if it waits in native code, that ends now
         if x.wait != Wait::None { vm.wake(t); }
     } else if free && (c.started || t == vm.main_tid || !c.frames.is_empty()) {
@@ -124,7 +137,7 @@ pub fn wait(vm: &mut Vm, c: &mut Ctx, set: u64, info: u64, end: u64) -> NRes {
     if p != 0 {
         let sig = p.trailing_zeros() + 1;
         c.sigpend &= !(1 << (sig - 1));
-        if info != 0 { sl(info, 128).fill(0); w32(info, sig); w32(info + 8, -6i32 as u32); w64(info + 16, 4321 | (vm.ext.uid() as u64) << 32); }
+        if info != 0 { sl(info, 128).fill(0); w32(info, sig); w32(info + 8, -6i32 as u32); w64(info + 16, super::child::me(vm) as u64 | (vm.ext.uid() as u64) << 32); }
         return Ok(sig as u64);
     }
     if vm.host.now() >= end { return Ok(-11i64 as u64); }
@@ -144,7 +157,7 @@ fn push(vm: &mut Vm, c: &mut Ctx, sig: u32, h: [u64; 4], code: i32, addr: u64) -
     sl(sp, 128 + 464 + 16).fill(0);
     w32(sp, sig);
     w32(sp + 8, code as u32);
-    w64(sp + 16, if addr != 0 || code > 0 { addr } else { 4321 | (vm.ext.uid() as u64) << 32 });
+    w64(sp + 16, if addr != 0 || code > 0 { addr } else { super::child::me(vm) as u64 | (vm.ext.uid() as u64) << 32 });
     let u = sp + 128;
     w64(u + 16, a); w32(u + 24, if n == 0 { 2 } else { (top == a + n) as u32 }); w64(u + 32, n);
     w64(u + 40, c.oldmask.take().unwrap_or(c.sigmask));
@@ -161,7 +174,7 @@ fn push(vm: &mut Vm, c: &mut Ctx, sig: u32, h: [u64; 4], code: i32, addr: u64) -
     let r = sp + SIZE;
     w64(r, c.cpu.x[29]); w64(r + 8, c.cpu.pc);
     c.sigmask |= h[3] | if flags & 0x4000_0000 == 0 { 1 << (sig - 1) } else { 0 };
-    if flags & 0x8000_0000 != 0 { vm.proc().sigs.insert(sig, [0; 4]); }
+    if flags & 0x8000_0000 != 0 { let k = key(vm, sig); vm.proc().sigs.insert(k, [0; 4]); }
     let x = &mut c.cpu;
     x.sp = sp;
     x.x[29] = r;

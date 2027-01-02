@@ -318,7 +318,7 @@ final class Adb {
     /** What `am start -W` says once the app is on the screen; `since`: when it was started, in ms since 1970 */
     private void shown(String how, long since) {
         later = true;
-        Handler h = new Handler(Looper.getMainLooper());
+        Handler h = new Handler(Boot.looper);
         long end = SystemClock.uptimeMillis() + 10_000;
         h.postDelayed(new Runnable() { public void run() {
             Atm.Act a = Atm.get().resumed;
@@ -366,7 +366,7 @@ final class Adb {
                 if (x == null) { o.append("Failure [DELETE_FAILED_INTERNAL_ERROR]\n"); return 1; }
                 if (x.system) { o.append("Failure [DELETE_FAILED_INTERNAL_ERROR: part of the system]\n"); return 1; }
                 boolean front = x.pkg.equals(Pm.get().app.packageName);
-                if (f.contains("-k")) { Apps.rm(new File("/data/app-lib/" + x.pkg)); Apps.forget(x); Apps.rm(new File(x.file)); } else Apps.remove(x);
+                if (f.contains("-k")) { Apps.rm(new File("/data/app-lib/" + x.pkg)); Apps.forget(x); Apps.rm(new File(x.file)); Pm.get().changed(x.pkg); } else Apps.remove(x);
                 o.append("Success\n");
                 if (front || Pm.get().home()) Sys.host("home");
                 return 0;

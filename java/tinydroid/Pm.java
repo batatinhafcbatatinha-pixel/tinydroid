@@ -13,6 +13,7 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 
 import static tinydroid.Sys.tr;
@@ -30,11 +31,16 @@ public abstract class Pm extends IPackageManager.Stub {
     PackageParser.Package app;
     long installed;
 
+    /** The storage that all apps lie on, as every phone calls its own (StorageManager.UUID_DEFAULT). Some send it on as a text, and break off if there is none. */
+    private static final java.util.UUID STORAGE = new java.util.UUID(0x412176649172527aL, 0xb3d5edabb50a7d69L);
     static final String[] FEATURES = { "android.hardware.touchscreen", "android.hardware.touchscreen.multitouch", "android.hardware.touchscreen.multitouch.distinct", "android.hardware.faketouch", "android.hardware.screen.portrait", "android.hardware.screen.landscape", "android.hardware.wifi", "android.hardware.ram.low", "android.hardware.audio.output", "android.software.input_methods", "android.software.print" };
+    /** What a television has and other devices do not, and what it has not: the mouse is a finger there as well, but no app may count on one. */
+    private static final String[] TV = { PackageManager.FEATURE_TELEVISION, PackageManager.FEATURE_LEANBACK };
+    private static final List<String> NO_TV = Arrays.asList("android.hardware.touchscreen", "android.hardware.touchscreen.multitouch", "android.hardware.touchscreen.multitouch.distinct", "android.hardware.screen.portrait");
 
     PackageParser.Package install(String path) throws Exception {
         PackageParser.Package p = read(path);
-        Sys.setPackage(p.packageName, Bundles.base(path));
+        Sys.setPackage(p.packageName, p.mVersionName, Bundles.base(path));
         granted.addAll(grants(p.packageName));
         installed = new File(path).lastModified();
         return app = p;
@@ -77,7 +83,7 @@ public abstract class Pm extends IPackageManager.Stub {
             p.usesLibraryFiles = new String[] { HTTP_JAR };
             p.usesLibraryInfos = new ArrayList<>(java.util.Arrays.asList(new SharedLibraryInfo(HTTP_JAR, null, null, HTTP, SharedLibraryInfo.VERSION_UNDEFINED, SharedLibraryInfo.TYPE_BUILTIN, new VersionedPackage("android", 0L), null, null)));
         }
-        a.seInfo = "default";
+        a.seInfo = "default"; a.storageUuid = STORAGE;
         a.initForUser(0);
         for (String s : new String[] { "", "/files", "/cache", "/code_cache", "/databases", "/shared_prefs" }) { new File(data + s).mkdirs(); }
         new File(a.deviceProtectedDataDir).mkdirs();
@@ -126,20 +132,29 @@ public abstract class Pm extends IPackageManager.Stub {
     /** The libraries that it brings, in its archives */
     private String[] made() { if (made == null) { ApplicationInfo a = app.applicationInfo; made = Sys.libs(a.splitSourceDirs == null ? a.sourceDir : a.sourceDir + ":" + String.join(":", a.splitSourceDirs)); } return made; }
     private boolean has(String lib) { for (String n : made()) if (n.equals(lib)) return true; return false; }
-    /** Others see it if they are stores and the like, which ask for that, or so old that nobody had to ask. */
-    boolean sees() { return app != null && (app.applicationInfo.targetSdkVersion < 30 || app.requestedPermissions.contains("android.permission.QUERY_ALL_PACKAGES") || home()); }
+    /** Some see all others: stores and the like, which ask for that, and those that are so old that nobody had to ask. */
+    private boolean all() { return app != null && (app.applicationInfo.targetSdkVersion < 30 || app.requestedPermissions.contains("android.permission.QUERY_ALL_PACKAGES") || home()); }
+    private volatile Queries queries;
+    /** (two that ask at the same time may both read them, and find the same) */
+    private Queries queries() { Queries q = queries; if (q == null) queries = q = new Queries(app); return q; }
+    /** Does the app that runs see this one? Whoever tells it something about others asks here. */
+    boolean sees(Apps.App a) { return app != null && (a.pkg.equals(app.packageName) || all() || queries().sees(a)); }
+    /** The app of this name, if it is there and the one that runs sees it */
+    private Apps.App seen(String n) { if (app == null || !n.equals(app.packageName) && !all() && queries().nobody()) return null; Apps.App a = Apps.find(n); return a != null && sees(a) ? a : null; }
+    /** All others that it sees */
+    private List<Apps.App> seen() { List<Apps.App> l = new ArrayList<>(); if (app != null && (all() || !queries().nobody())) for (Apps.App a : Apps.list()) if (!a.pkg.equals(app.packageName) && sees(a)) l.add(a); return l; }
     /** Something happened to this app. */
     void changed(String n) { if (app == null || !n.equals(app.packageName)) pkgs.remove(n); }
     /** Where the files of another app lie: on a phone none of these is missing, and apps that list what is installed make a File of each */
     static void place(ApplicationInfo a, String file) {
         a.sourceDir = a.publicSourceDir = file;
         a.nativeLibraryRootDir = file.startsWith("/system/") ? "/system/lib/" + a.packageName : "/data/app-lib/" + a.packageName; a.nativeLibraryDir = a.nativeLibraryRootDir;
-        a.primaryCpuAbi = "arm64-v8a"; a.seInfo = "default";
+        a.primaryCpuAbi = "arm64-v8a"; a.seInfo = "default"; a.storageUuid = STORAGE;
         a.initForUser(0);
     }
     PackageParser.Package pkg(String n) {
         PackageParser.Package p = pkgs.get(n);
-        if (p == null && n != null && !"android".equals(n) && sees()) { Apps.App a = Apps.find(n); if (a != null) try { p = new PackageParser().parsePackage(new File(a.file), 0); sign(p, a.file); p.applicationInfo.flags |= ApplicationInfo.FLAG_INSTALLED | (a.system ? ApplicationInfo.FLAG_SYSTEM : 0); if (p.applicationInfo.processName == null) p.applicationInfo.processName = n; p.applicationInfo.uid = UID + 1; p.applicationInfo.splitSourceDirs = p.applicationInfo.splitPublicSourceDirs = p.splitCodePaths; place(p.applicationInfo, p.baseCodePath); pkgs.put(n, p); } catch (Exception e) { return null; } }
+        if (p == null && n != null && !"android".equals(n)) { Apps.App a = seen(n); if (a != null) try { p = new PackageParser().parsePackage(new File(a.file), 0); sign(p, a.file); p.applicationInfo.flags |= ApplicationInfo.FLAG_INSTALLED | (a.system ? ApplicationInfo.FLAG_SYSTEM : 0); if (p.applicationInfo.processName == null) p.applicationInfo.processName = n; p.applicationInfo.uid = UID + 1; p.applicationInfo.splitSourceDirs = p.applicationInfo.splitPublicSourceDirs = p.splitCodePaths; place(p.applicationInfo, p.baseCodePath); pkgs.put(n, p); } catch (Exception e) { return null; } }
         if (p == null && "android".equals(n)) {
             try {
                 p = new PackageParser().parsePackage(new File("/system/framework/framework-res.apk"), 0);
@@ -242,15 +257,16 @@ public abstract class Pm extends IPackageManager.Stub {
         }
         return p;
     }
-    public ParceledListSlice getInstalledPackages(int flags, int user) { ArrayList<PackageInfo> l = new ArrayList<>(); if (app != null) l.add(getPackageInfo(app.packageName, flags, 0)); if (sees()) for (Apps.App a : Apps.list()) if (!a.pkg.equals(app.packageName)) l.add(brief(a, flags)); l.add(getPackageInfo("android", flags, 0)); return new ParceledListSlice<>(l); }
-    public ParceledListSlice getInstalledApplications(int flags, int user) { ArrayList<ApplicationInfo> l = new ArrayList<>(); if (app != null) l.add(getApplicationInfo(app.packageName, flags, 0)); if (sees()) for (Apps.App a : Apps.list()) if (!a.pkg.equals(app.packageName)) l.add(Apps.info(a).applicationInfo); l.add(getApplicationInfo("android", flags, 0)); return new ParceledListSlice<>(l); }
+    public ParceledListSlice getInstalledPackages(int flags, int user) { ArrayList<PackageInfo> l = new ArrayList<>(); if (app != null) l.add(getPackageInfo(app.packageName, flags, 0)); for (Apps.App a : seen()) l.add(brief(a, flags)); l.add(getPackageInfo("android", flags, 0)); return new ParceledListSlice<>(l); }
+    public ParceledListSlice getInstalledApplications(int flags, int user) { ArrayList<ApplicationInfo> l = new ArrayList<>(); if (app != null) l.add(getApplicationInfo(app.packageName, flags, 0)); for (Apps.App a : seen()) l.add(Apps.info(a).applicationInfo); l.add(getApplicationInfo("android", flags, 0)); return new ParceledListSlice<>(l); }
     /** With a SIM card this is a phone, without one a tablet: apps that want a number ask for it. */
     private static final String[] PHONE = { "android.hardware.telephony", "android.hardware.telephony.gsm" };
     private static boolean phone() { return "READY".equals(android.os.SystemProperties.get("gsm.sim.state")); }
-    public boolean hasSystemFeature(String f, int v) { for (String s : FEATURES) if (s.equals(f)) return true; return (PHONE[0].equals(f) || PHONE[1].equals(f)) && phone() || f.equals(PackageManager.FEATURE_WEBVIEW) && WebEngine.able(); }
+    private static ArrayList<String> features() { ArrayList<String> l = new ArrayList<>(Arrays.asList(FEATURES)); if (Boot.tv()) { l.removeAll(NO_TV); Collections.addAll(l, TV); } return l; }
+    public boolean hasSystemFeature(String f, int v) { return features().contains(f) || (PHONE[0].equals(f) || PHONE[1].equals(f)) && phone() || f.equals(PackageManager.FEATURE_WEBVIEW) && WebEngine.able(); }
     public ParceledListSlice getSystemAvailableFeatures() {
         ArrayList<FeatureInfo> l = new ArrayList<>();
-        ArrayList<String> n = new ArrayList<>(Arrays.asList(FEATURES));
+        ArrayList<String> n = features();
         if (phone()) Collections.addAll(n, PHONE);
         if (WebEngine.able()) n.add(PackageManager.FEATURE_WEBVIEW);
         for (String s : n) { FeatureInfo f = new FeatureInfo(); f.name = s; l.add(f); }
@@ -266,12 +282,13 @@ public abstract class Pm extends IPackageManager.Stub {
     public boolean hasSigningCertificate(String n, byte[] cert, int type) { return signed(pkg(n), cert, type); }
     public boolean hasUidSigningCertificate(int uid, byte[] cert, int type) { String[] n = getPackagesForUid(uid); return n != null && signed(pkg(n[0]), cert, type); }
     /** Does the app that asks know this package? */
-    private boolean there(String n) { return "android".equals(n) || app != null && app.packageName.equals(n) || sees() && Apps.find(n) != null; }
+    boolean there(String n) { return "android".equals(n) || app != null && app.packageName.equals(n) || n != null && seen(n) != null; }
     public String getInstallerPackageName(String n) {
         // (stores ask about one app after the other, and to look for one takes a file for each that is installed: once is enough)
-        Apps.App a = sees() || app != null && app.packageName.equals(n) ? Apps.find(n) : null;
+        Apps.App a = n == null ? null : seen(n);
         if (a == null && !there(n)) throw new IllegalArgumentException("Unknown package: " + n);
-        return a == null ? null : Apps.from(a);
+        String f = a == null ? null : Apps.from(a);
+        return f == null || all() || there(f) ? f : null;
     }
     public InstallSourceInfo getInstallSourceInfo(String n) { try { String f = getInstallerPackageName(n); return new InstallSourceInfo(f, null, null, f); } catch (IllegalArgumentException e) { return null; } }
     public IPackageInstaller getPackageInstaller() { return Installer.get(); }
@@ -331,6 +348,34 @@ public abstract class Pm extends IPackageManager.Stub {
         for (PackageParser.Activity x : app.receivers) if (x.info.name.equals(cls)) return !main(x.info.processName);
         return false;
     }
+    /**
+     * Does this service need a process of its own? Those of which an app wants several at once do, each in one, as a browser does for its pages: they cannot share what there is
+     * once in a process. The code of such an app also looks which of its processes it is in, so its other services have the ones that they ask for, too. In any other app they work in
+     * the one that there is, and take less memory there.
+     */
+    boolean apart(ServiceInfo s) {
+        String p = s.processName;
+        if (main(p) || !s.packageName.equals(app.packageName)) return false;
+        // what is not a service may be talked to as if it were in this one
+        for (PackageParser.Activity x : app.activities) if (p.equals(x.info.processName)) return false;
+        for (PackageParser.Activity x : app.receivers) if (p.equals(x.info.processName)) return false;
+        for (PackageParser.Provider x : app.providers) if (p.equals(x.info.processName)) return false;
+        return several();
+    }
+    private Boolean several;
+    /** Does the app want several services of a kind, each in a process of its own? */
+    private boolean several() {
+        if (several != null) return several;
+        HashMap<Class<?>, String> in = new HashMap<>();
+        for (PackageParser.Service x : app.services) if (!main(x.info.processName)) for (Class<?> k : kinds(x.info.name)) { String q = in.putIfAbsent(k, x.info.processName); if (q != null && !q.equals(x.info.processName)) return several = true; }
+        return several = false;
+    }
+    /** What a service of the app is, apart from being one */
+    private static java.util.List<Class<?>> kinds(String name) {
+        ArrayList<Class<?>> l = new ArrayList<>();
+        try { for (Class<?> k = Class.forName(name, false, Realm.classes()).getSuperclass(); k.getClassLoader() != Object.class.getClassLoader(); k = k.getSuperclass()) l.add(k); } catch (ClassNotFoundException | LinkageError e) { }
+        return l;
+    }
     static boolean main(String proc) { return proc == null || proc.equals(get().app.applicationInfo.processName); }
 
     static int match(IntentFilter f, Intent i, String type) { return f.match(i.getAction(), type, i.getScheme(), i.getData(), i.getCategories(), "tinydroid"); }
@@ -382,7 +427,7 @@ public abstract class Pm extends IPackageManager.Stub {
         if (l.isEmpty() && i.hasCategory(Intent.CATEGORY_HOME) && Intent.ACTION_MAIN.equals(i.getAction()) && i.getComponent() == null && i.getPackage() == null) { Apps.App a = new Apps.App(); a.pkg = "id.tinydroid.home"; a.main = a.pkg + ".Home"; a.label = "Tinydroid"; a.file = "/system/app/home.apk"; a.system = true; a.target = 30; ResolveInfo r = new ResolveInfo(); r.activityInfo = Apps.info(a); r.match = 0x108000; r.isDefault = r.system = true; l.add(r); }
         // pages of the Play Store, for apps that ask first whether anybody shows them
         if (l.isEmpty() && Install.play(i) != null) { ResolveInfo r = new ResolveInfo(); r.activityInfo = Store.screen("tinydroid.Install"); r.match = 0x108000; r.isDefault = r.system = true; l.add(r); }
-        if (l.isEmpty() || Intent.ACTION_MAIN.equals(i.getAction())) if (sees()) others(i, l);
+        if (l.isEmpty() || Intent.ACTION_MAIN.equals(i.getAction())) others(i, l);
         // pages are for the browser of the computer: whoever looks for one before he opens a page finds it
         if (l.isEmpty() && Intent.ACTION_VIEW.equals(i.getAction()) && i.getComponent() == null && (i.getPackage() == null || i.getPackage().equals("android")) && ("https".equals(i.getScheme()) || "http".equals(i.getScheme()))) {
             ResolveInfo r = new ResolveInfo(); r.activityInfo = Store.screen(WEB); r.activityInfo.nonLocalizedLabel = tr("Browser on the computer"); r.match = 0x208000; r.isDefault = r.system = true;
@@ -404,7 +449,7 @@ public abstract class Pm extends IPackageManager.Stub {
     }
     /** Nothing on this device ever loses a permission because it was not used. */
     public boolean isAutoRevokeWhitelisted(String p) { return true; }
-    static final String WEB = "tinydroid.Peramban", PAGE = "tinydroid.Setelan";
+    static final String WEB = "tinydroid.Browser", PAGE = "tinydroid.Prefs";
     /** Names of addresses that this app has for itself, each with a space in front: a page in the browser comes back to it with them. */
     String names() {
         StringBuilder s = new StringBuilder();
@@ -415,10 +460,10 @@ public abstract class Pm extends IPackageManager.Stub {
     private void others(Intent i, List<ResolveInfo> l) {
         ComponentName c = i.getComponent();
         boolean main = Intent.ACTION_MAIN.equals(i.getAction()) && (i.hasCategory(Intent.CATEGORY_LAUNCHER) || i.getPackage() != null) && !i.hasCategory(Intent.CATEGORY_HOME);
-        if (c == null && !main) return;
-        for (Apps.App a : Apps.list()) {
-            if (a.pkg.equals(app.packageName) || a.main.isEmpty() || a.home) continue;
-            if (c != null ? !c.getPackageName().equals(a.pkg) || !c.getClassName().equals(a.main) : i.getPackage() != null && !i.getPackage().equals(a.pkg)) continue;
+        String n = c != null ? c.getPackageName() : i.getPackage();
+        if (c == null && !main || app == null || app.packageName.equals(n)) return;
+        for (Apps.App a : n == null ? seen() : Collections.singletonList(seen(n))) {
+            if (a == null || a.main.isEmpty() || a.home || c != null && !c.getClassName().equals(a.main)) continue;
             ResolveInfo r = new ResolveInfo();
             r.activityInfo = Apps.info(a); r.match = 0x108000; r.nonLocalizedLabel = a.label; r.isDefault = true;
             l.add(r);

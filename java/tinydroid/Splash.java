@@ -22,7 +22,7 @@ final class Splash {
     /** A window of an activity is there for the first time, and empty. */
     static void begin(Wm.Win w) {
         Splash s = w.splash = new Splash(w);
-        new Handler(Looper.getMainLooper()).postDelayed(s::show, PATIENCE);
+        new Handler(Boot.looper).postDelayed(s::show, PATIENCE);
     }
     void end() {
         over = true; w.splash = null;

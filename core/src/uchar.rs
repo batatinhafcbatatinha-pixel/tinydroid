@@ -10,15 +10,18 @@ pub(crate) fn w32(d: &[u8], o: usize) -> usize { crate::mem::at(d, o, 4); u32::f
 pub(crate) struct Table { d: &'static [u8], at: usize, high: u32, last: usize }
 impl Table {
     pub fn new(d: &'static [u8], t: usize) -> Table { Table { d, at: t + 16, high: (w16(d, t + 14) as u32) << 11, last: w16(d, t + 6) + (w16(d, t + 8) << 2) - 4 } }
-    pub fn get(&self, c: u32) -> usize {
+    /// One with numbers of 32 bits, and where these begin
+    pub fn wide(d: &'static [u8], t: usize) -> (Table, usize) { let n = w16(d, t + 6); (Table { last: (w16(d, t + 8) << 2) - 4, ..Table::new(d, t) }, t + 16 + n * 2) }
+    pub fn get(&self, c: u32) -> usize { w16(self.d, self.at + self.place(c) * 2) }
+    pub fn place(&self, c: u32) -> usize {
         let ix = |i: usize| w16(self.d, self.at + i * 2);
         let low = (c & 31) as usize;
-        ix(match c {
+        match c {
             0xd800..=0xdbff => (ix((c >> 5) as usize + 0x140) << 2) + low,
             0..=0xffff => (ix((c >> 5) as usize) << 2) + low,
             _ if c >= self.high => self.last,
             _ => (ix(ix(0x820 + (c >> 11) as usize) + (c >> 5 & 63) as usize) << 2) + low,
-        })
+        }
     }
 }
 /// `kinds`: kind and number. `more`: where the bits of a character are among `words`. `odd`: characters whose cases are not one step apart
@@ -223,6 +226,22 @@ pub fn has(c: u32, p: u32, v: u32) -> bool {
     if p == KINDS { let k = kind(c) as u32; return v >> (k - (k > 17) as u32) & 1 != 0; }
     says(c, p) == Some(v)
 }
+/// Where the characters of some kinds begin and end, in turn, and at last the end of all characters. `mask` has a bit for each kind, in ICU's numbers.
+pub fn of_kinds(mask: u32) -> Vec<i32> {
+    let (mut v, mut on, mut same) = (vec![], false, None);
+    for c in (0..0x110000).step_by(32) {
+        // so many lie together in the table, and most of these pieces are one and the same: nothing changes in there
+        let p = ICU.get().map(|i| i.kinds.place(c));
+        if p.is_some() && p == same { continue; }
+        let n = v.len();
+        for c in c..c + 32 { if has(c, KINDS, mask) != on { on = !on; v.push(c as i32); } }
+        same = if v.len() == n { p } else { None };
+    }
+    v.push(0x110000);
+    v
+}
+/// The same as a number, 0 also where nothing is known
+pub fn value(c: u32, p: u32) -> u32 { says(c, p).unwrap_or(0) }
 /// What a property says of a character, in ICU's numbers; None for a property that nobody can ask for here
 fn says(c: u32, p: u32) -> Option<u32> {
     let bits = |k: usize, at: u32, n: u32| (word(c, k) >> at) as u32 & (1 << n) - 1;
@@ -249,8 +268,11 @@ fn says(c: u32, p: u32) -> Option<u32> {
         ORDER => order(c) as u32,
         0x1003 => bits(2, 0, 5),
         0x1004 => bits(0, 17, 3),
+        0x1005 => (k - (k > 17) as u8) as u32,
         0x1008 => bits(2, 20, 6),
         SCRIPT => script_no(c) as u32,
+        // which part of a Korean syllable it is: the same table as for 0x1012 has that, in other numbers
+        0x100b => [0, 0, 0, 0, 1, 0, 4, 5, 3, 2].get(bits(2, 5, 5) as usize).copied().unwrap_or(0),
         0x1012 => bits(2, 5, 5),
         0x1013 => bits(2, 15, 5),
         0x1014 => bits(2, 10, 5),
@@ -372,6 +394,8 @@ mod tests {
         for c in 0..128 { let k = ICU.get().unwrap().kinds.get(c) as u8 & 31; assert_eq!(kind(c), if k > 16 { k + 1 } else { k }, "{c}"); }
         for (c, k) in [('Ä', 1), ('ß', 2), ('ǅ', 3), ('ʰ', 4), ('字', 5), ('\u{301}', 6), ('٣', 9), ('Ⅷ', 10), ('½', 11), ('\u{2028}', 13), ('\u{200d}', 16), ('–', 20), ('€', 26), ('😀', 28), ('«', 29), ('»', 30)] { assert_eq!(kind(c as u32), k, "{c}"); }
         assert_eq!((kind(0xe000), kind(0xd800), kind(0x378)), (18, 19, 0));
+        // all characters of some kinds, by pieces of the table and one by one
+        for m in [0, 1, 1 << 9, 1 << 17, 0xf << 24, !(0xf << 24)] { let v = of_kinds(m); assert_eq!((v.last(), (0..0x110000).find(|c| has(*c, KINDS, m) != (v.partition_point(|x| *x <= *c as i32) & 1 != 0))), (Some(&0x110000), None), "{m:x}"); }
         assert_eq!((digit(0x104a0, 10), digit('٣' as u32, 10), digit('z' as u32, 36), digit('Ｆ' as u32, 16), digit('²' as u32, 10), digit('9' as u32, 8)), (0, 3, 35, 15, -1, -1));
         assert_eq!((numeric('½' as u32), numeric('Ⅻ' as u32), numeric('萬' as u32), numeric('x' as u32), numeric('.' as u32)), (-2, 12, 10000, 33, -1));
         assert_eq!(number('⅓' as u32), Some(1. / 3.));

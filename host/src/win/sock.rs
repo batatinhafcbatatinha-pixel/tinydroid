@@ -147,15 +147,19 @@ pub fn name(s: Sock) -> Addr { let mut a = addr(([0; 4], 0)); let mut l = 16; un
 pub fn shut(s: Sock, how: i32) { unsafe { shutdown(s, how); } }
 pub fn close(s: Sock) { unsafe { closesocket(s); } }
 
-/// One question to the system. Our heap belongs to the thread that runs the device, so this lives in the system's.
+/// One question to the system. Our heap belongs to the thread that runs the device, so this lives in the system's. `back`: the name of the first address is wanted
 #[repr(C)]
-struct Ask { name: [u16; 256], n: std::sync::atomic::AtomicI32, ip: [[u8; 4]; 16] }
+struct Ask { name: [u16; 256], n: std::sync::atomic::AtomicI32, ip: [[u8; 4]; 16], back: bool }
 unsafe extern "system" fn asker(p: *mut std::ffi::c_void) -> u32 {
     let q = &mut *(p as *mut Ask);
     let mut l: *mut AddrInfo = std::ptr::null_mut();
     let h = AddrInfo { flags: 0, family: 2, ty: 1, proto: 0, len: 0, name: std::ptr::null_mut(), addr: std::ptr::null_mut(), next: std::ptr::null_mut() };
     let mut n = 0;
-    if GetAddrInfoW(q.name.as_ptr(), std::ptr::null(), &h, &mut l) == 0 {
+    if q.back {
+        let a = addr((q.ip[0], 0));
+        // (4: only a name, no digits)
+        n = (GetNameInfoW(&a, 16, q.name.as_mut_ptr(), 256, std::ptr::null_mut(), 0, 4) == 0) as usize;
+    } else if GetAddrInfoW(q.name.as_ptr(), std::ptr::null(), &h, &mut l) == 0 {
         let mut a = l;
         while !a.is_null() && n < 16 { if (*a).family == 2 { q.ip[n] = (*(*a).addr).ip; n += 1; } a = (*a).next; }
         FreeAddrInfoW(l);
@@ -169,11 +173,12 @@ fn ask(h: &str) -> *mut Ask {
     unsafe {
         let q = HeapAlloc(GetProcessHeap(), 8, std::mem::size_of::<Ask>()) as *mut Ask;
         for (i, c) in h.encode_utf16().take(255).enumerate() { (*q).name[i] = c; }
+        if let Some(ip) = crate::net::back(h) { ((*q).ip[0], (*q).back) = (ip, true); }
         (*q).n = std::sync::atomic::AtomicI32::new(-1);
         q
     }
 }
-unsafe fn answer(p: *mut Ask) -> Option<Vec<Vec<u8>>> { let q = &*p; let n = q.n.load(std::sync::atomic::Ordering::Acquire); if n < 0 { return None; } let v = q.ip[..n as usize].iter().map(|a| a.to_vec()).collect(); HeapFree(GetProcessHeap(), 0, p as *mut u8); Some(v) }
+unsafe fn answer(p: *mut Ask) -> Option<Vec<Vec<u8>>> { let q = &*p; let n = q.n.load(std::sync::atomic::Ordering::Acquire); if n < 0 { return None; } let v = if q.back && n > 0 { vec![String::from_utf16_lossy(q.name.split(|c| *c == 0).next().unwrap()).into_bytes()] } else { q.ip[..n as usize].iter().map(|a| a.to_vec()).collect() }; HeapFree(GetProcessHeap(), 0, p as *mut u8); Some(v) }
 /// Look a name up without waiting: `done` gets the addresses, at the next `answers`.
 #[allow(static_mut_refs)]
 pub fn lookup(h: &str, done: impl FnOnce(Vec<Vec<u8>>) + Send + 'static) {

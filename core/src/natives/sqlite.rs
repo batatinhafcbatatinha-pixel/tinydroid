@@ -6,6 +6,7 @@
 //! the connections of a database with a write-ahead log share lives in plain
 //! memory: they are all in here.
 use super::lang::err;
+use crate::collate::Order;
 use crate::fiber::{self, Fiber};
 use crate::heap::*;
 use crate::vfs::*;
@@ -387,10 +388,26 @@ fn step(vm: &mut Vm, c: &mut Conn, s: sq) -> Result<c_int, Trap> {
     if r & 0xff == 5 && unsafe { BUSY } { if let Err(e) = wait(vm, c) { unsafe { sqlite3_reset(s); } return Err(e); } }
     Ok(r)
 }
-unsafe extern "C" fn collate(_: *mut c_void, n: c_int, a: *const u8, m: c_int, b: *const u8) -> c_int {
-    let (a, b) = (String::from_utf8_lossy(std::slice::from_raw_parts(a, n as usize)), String::from_utf8_lossy(std::slice::from_raw_parts(b, m as usize)));
-    let k = |s: &str| s.chars().flat_map(|c| c.to_lowercase()).map(|c| match c { 'à'..='å' => 'a', 'è'..='ë' => 'e', 'ì'..='ï' => 'i', 'ò'..='ö' => 'o', 'ù'..='ü' => 'u', 'ñ' => 'n', 'ç' => 'c', c => c }).collect::<Vec<char>>();
-    k(&a).cmp(&k(&b)).then_with(|| b.cmp(&a)) as c_int
+/// The order of a language's words (`lang` as in sv_SE). It is looked for when two of them are compared for the first time.
+struct Words { d: Option<super::bundle::Data>, lang: String, order: std::cell::OnceCell<Option<Order>> }
+unsafe extern "C" fn collate<const WHOLE: bool>(w: *mut c_void, n: c_int, a: *const u8, m: c_int, b: *const u8) -> c_int {
+    let text = |p: *const u8, n: c_int| String::from_utf8_lossy(if n == 0 { &[] } else { std::slice::from_raw_parts(p, n as usize) });
+    let (w, a, b) = (&*(w as *const Words), text(a, n), text(b, m));
+    let r = match w.order.get_or_init(|| Order::of(w.d?, &w.lang)) { Some(o) => o.cmp(&a, &b, WHOLE), None => a.cmp(&b) };
+    r as c_int
+}
+/// How words are compared: to LOCALIZED those are the same that differ only in accents or capitals, to UNICODE they are not.
+fn ordered(vm: &mut Vm, db: sq, lang: &str) {
+    thread_local! { static ALL: std::cell::RefCell<Vec<&'static Words>> = const { std::cell::RefCell::new(vec![]) }; }
+    let lang = super::world::Tag::parse(lang).id();
+    let known = ALL.with_borrow(|l| l.iter().copied().find(|w| w.lang == lang));
+    let w = known.unwrap_or_else(|| {
+        let w: &'static Words = Box::leak(Box::new(Words { d: super::bundle::data(vm), lang, order: Default::default() }));
+        ALL.with_borrow_mut(|l| l.push(w));
+        w
+    });
+    let w = w as *const Words as *mut c_void;
+    unsafe { for n in [c"LOCALIZED", c"PHONEBOOK"] { sqlite3_create_collation(db, n.as_ptr(), 1, w, Some(collate::<false>)); } sqlite3_create_collation(db, c"UNICODE".as_ptr(), 1, w, Some(collate::<true>)); }
 }
 /// `text REGEXP pattern`, which the SQLite of Android has from ICU: the whole text has to fit. The pattern is kept as long as the statement asks for the same one.
 unsafe extern "C" fn regexp(c: sq, _: c_int, v: *mut sq) {
@@ -486,13 +503,15 @@ pub fn register(n: &mut Nats) {
         let x = Conn { db, path: p, open: 0, cancel: false, left: None, rows: None };
         if r != 0 { let t = fail(&x, ": Could not open database"); unsafe { sqlite3_close_v2(db); } return Err(t); }
         if f != 1 && unsafe { sqlite3_db_readonly(db, std::ptr::null()) } == 1 { let t = fail_code(8, "not an error", ": Could not open the database in read/write mode."); unsafe { sqlite3_close_v2(db); } return Err(t); }
-        unsafe { sqlite3_busy_handler(db, Some(busy), std::ptr::null_mut()); sqlite3_extended_result_codes(db, 1); for n in [c"LOCALIZED", c"UNICODE", c"PHONEBOOK"] { sqlite3_create_collation(db, n.as_ptr(), 1, std::ptr::null_mut(), Some(collate)); } sqlite3_create_function_v2(db, c"regexp".as_ptr(), 2, 1 | 0x800, std::ptr::null_mut(), Some(regexp), 0, 0, 0); }
+        unsafe { sqlite3_busy_handler(db, Some(busy), std::ptr::null_mut()); sqlite3_extended_result_codes(db, 1); sqlite3_create_function_v2(db, c"regexp".as_ptr(), 2, 1 | 0x800, std::ptr::null_mut(), Some(regexp), 0, 0, 0); }
+        ordered(vm, db, "");
         let h = crate::handle(x);
         unsafe { sqlite3_progress_handler(db, 1000, Some(progress), h as usize as *mut c_void); }
         Ok(h)
     });
     n.n("nativeClose", |_, a| { let c = unsafe { Box::from_raw(a.j(0) as usize as *mut Conn) }; unsafe { sqlite3_close_v2(c.db); } Ok(0) });
-    for k in ["nativeRegisterCustomScalarFunction", "nativeRegisterCustomAggregateFunction", "nativeRegisterLocalizedCollators"] { n.n(k, |_, _| Ok(0)); }
+    for k in ["nativeRegisterCustomScalarFunction", "nativeRegisterCustomAggregateFunction"] { n.n(k, |_, _| Ok(0)); }
+    n.n("nativeRegisterLocalizedCollators", |vm, a| { let l = vm.str_get(a.r(2)); ordered(vm, cn(a.j(0)).db, &l); Ok(0) });
     n.n("nativeCancel", |_, a| { cn(a.j(0)).cancel = true; Ok(0) });
     n.n("nativeResetCancel", |_, a| { cn(a.j(0)).cancel = false; Ok(0) });
     n.n("nativeGetDbLookaside", |_, _| Ok(0));

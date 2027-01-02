@@ -2,7 +2,7 @@
 //! behind the `Fs` trait: a directory tree natively, `MemFs` in the browser.
 use crate::links::{Links, ELOOP, O_NOFOLLOW};
 use crate::watch::{self, Ear, Watch};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::rc::Rc;
 
@@ -34,9 +34,14 @@ pub const S_REG: u32 = 0o100000;
 pub const S_LNK: u32 = 0o120000;
 const S_PIPE: u32 = 0o010000;
 const S_SOCK: u32 = 0o140000;
+const S_CHR: u32 = 0o020000;
 
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Stat { pub mode: u32, pub size: u64, pub mtime: i64, pub ino: u64, pub nlink: u32 }
+impl Stat {
+    /// Which device it is, 0 for what is none. As a file it has the same number (`device`).
+    pub fn dev(&self) -> u64 { if self.mode & 0o170000 == S_CHR { self.ino } else { 0 } }
+}
 
 /// Somebody else has a file in his hands for a moment. Only who has said `patience` before gets this one: the thread comes back, and
 /// the others go on meanwhile.
@@ -581,12 +586,27 @@ pub struct Door { wait: RefCell<VecDeque<(FKind, String)>>, name: RefCell<Vec<u8
 pub type At = ([u8; 4], u16);
 /// The address of the device in its network
 pub const WLAN: [u8; 4] = [10, 0, 2, 16];
+/// The device for itself, and the same by its new address, `::1`. That is not another word for the old one: a server may take the same port at both, as Tor does.
+/// Nobody has an old address with these numbers, so they stand for the new one here.
+pub const SELF: [u8; 4] = [127, 0, 0, 1];
+pub const SIX: [u8; 4] = [0, 0, 0, 1];
+/// Is that an address of the device?
+pub fn here(ip: [u8; 4]) -> bool { ip[0] == 127 || ip == [0; 4] || ip == SIX || ip == WLAN }
 /// The old address that a new one stands for: itself, the device, or any
-pub fn v4(ip: &[u8]) -> Option<[u8; 4]> { match ip.len() { 4 => ip.try_into().ok(), 16 if ip[..15].iter().all(|b| *b == 0) => Some(if ip[15] == 1 { [127, 0, 0, 1] } else { [0, 0, 0, ip[15]] }), 16 if ip[..10].iter().all(|b| *b == 0) && ip[10..12] == [255, 255] => ip[12..].try_into().ok(), _ => None } }
-/// What a connection within the device says about its ends: ours and that of the other side. It is the `path` of its descriptor.
-fn ends(a: &At, b: &At) -> String { format!("tcp {}.{}.{}.{} {} {}.{}.{}.{} {}", a.0[0], a.0[1], a.0[2], a.0[3], a.1, b.0[0], b.0[1], b.0[2], b.0[3], b.1) }
-impl Door { pub fn waiting(&self) -> bool { !self.wait.borrow().is_empty() } }
-type Queue = Rc<RefCell<VecDeque<u8>>>;
+pub fn v4(ip: &[u8]) -> Option<[u8; 4]> { match ip.len() { 4 => ip.try_into().ok(), 16 if ip[..15].iter().all(|b| *b == 0) => Some([0, 0, 0, ip[15]]), 16 if ip[..10].iter().all(|b| *b == 0) && ip[10..12] == [255, 255] => ip[12..].try_into().ok(), _ => None } }
+/// And as an app sees it
+pub fn seen(ip: [u8; 4]) -> Vec<u8> { if ip == SIX { std::net::Ipv6Addr::LOCALHOST.octets().into() } else { ip.into() } }
+/// What a socket within the device says about its address, and a connection about both ends: ours and that of the other side. It is the `path` of its descriptor.
+fn named(a: &At) -> String { format!("tcp {} {}", std::net::Ipv4Addr::from(a.0), a.1) }
+fn ends(a: &At, b: &At) -> String { format!("{} {} {}", named(a), std::net::Ipv4Addr::from(b.0), b.1) }
+/// One of the two out of that
+fn end(path: &str, peer: bool) -> Option<At> { let mut w = path.strip_prefix("tcp ")?.split(' ').skip(if peer { 2 } else { 0 }); Some((w.next()?.parse::<std::net::Ipv4Addr>().ok()?.octets(), w.next()?.parse().ok()?)) }
+impl Door {
+    pub fn waiting(&self) -> bool { !self.wait.borrow().is_empty() }
+    /// Who has come first: our end of the connection, and what it says about its ends
+    pub fn next(&self) -> Option<(FKind, String)> { self.wait.borrow_mut().pop_front() }
+}
+pub type Queue = Rc<RefCell<VecDeque<u8>>>;
 /// A pipe with a name, while somebody has it open. `owed` stands for the other end that open(2) would have waited for: whoever opens it takes that place.
 struct Pipe { q: std::rc::Weak<RefCell<VecDeque<u8>>>, reads: bool, owed: Option<Queue> }
 /// What lies on the disk for a pipe with a name: not every host has pipes, and the next process has to find it, too.
@@ -622,7 +642,33 @@ pub enum FKind {
     Tun,
     /// An end of a terminal
     Pty(crate::pty::End),
+    Mem(Rc<Mem>),
 }
+/// Shared memory. It lies in a file without a name, `h`, and what may be done with it is said here. `dev`: it comes from /dev/ashmem and has rights, `prot`, that can only become
+/// fewer; else it comes from memfd_create and has seals.
+pub struct Mem { pub h: u32, pub dev: bool, pub name: RefCell<String>, pub prot: Cell<i32>, seals: Cell<u32>, /* somebody has mapped it, so its name and its size stay */ pub mapped: Cell<bool> }
+/// Seals: no more of them, not shorter, not longer, not written to, and that only for who does not do it already
+const SEAL: u32 = 1;
+const SHRINK: u32 = 2;
+const GROW: u32 = 4;
+const WRITE: u32 = 8 | 16;
+impl Mem {
+    /// What the list of mapped memory calls it
+    pub fn called(&self) -> String { let n = self.name.borrow(); if !self.dev { format!("/memfd:{n} (deleted)") } else if n.is_empty() { "/dev/ashmem (deleted)".into() } else { format!("/dev/ashmem/{n} (deleted)") } }
+    /// (with the zero behind it there is room for 256 bytes)
+    pub fn rename(&self, n: &str) { let mut k = n.len().min(255); while !n.is_char_boundary(k) { k -= 1; } *self.name.borrow_mut() = n[..k].into(); }
+    /// From now on only this can be done with it. What was taken away does not come back.
+    pub fn protect(&self, prot: i32) -> Result<(), i32> { if prot & !self.prot.get() != 0 { return Err(EINVAL); } self.prot.set(prot); Ok(()) }
+    fn sealed(&self, how: u32) -> bool { self.seals.get() & how != 0 }
+}
+/// The device that shared memory comes from. Its name ends with the number of this start of the system (boot_id): the libraries of the system open that one, and apps may no longer open the one without.
+pub const ASHMEM: &str = "/dev/ashmem2f6a1c52-7a0c-4c1c-9d6a-3f1f6d1b9a11";
+/// The number of a device: libraries tell by it which one is open
+fn device(p: &str) -> Option<u64> {
+    Some(match p { "/dev/null" => 0x103, "/dev/zero" => 0x105, "/dev/random" => 0x108, "/dev/urandom" => 0x109, "/dev/tty" => 0x500, "/dev/ptmx" => 0x502, "/dev/ashmem" | ASHMEM => 0xa3d, _ => 0x8800 + p.strip_prefix("/dev/pts/")?.parse::<u64>().ok()? })
+}
+/// Which open file does this mean?
+pub fn numbered(p: &str) -> Option<i32> { p.strip_prefix("/proc/self/fd/").or_else(|| p.strip_prefix("/dev/fd/"))?.parse().ok() }
 /// Which libraries does this ELF file name?
 fn needed(d: &[u8]) -> Vec<String> {
     fn at<const N: usize>(d: &[u8], o: usize) -> [u8; N] { o.checked_add(N).and_then(|e| d.get(o..e)).map_or([0; N], |b| b.try_into().unwrap()) }
@@ -633,10 +679,12 @@ fn needed(d: &[u8]) -> Vec<String> {
     let Some(s) = l.iter().find(|x| x.0 == 5).and_then(|x| seg.iter().find(|s| s.0 == 1 && x.1 >= s.2 && x.1 < s.2 + s.3).map(|s| x.1 - s.2 + s.1)) else { return vec![] };
     l.iter().filter(|x| x.0 == 1).filter_map(|x| { let b = d.get(s.checked_add(x.1)?..)?; Some(String::from_utf8_lossy(&b[..b.iter().position(|c| *c == 0)?]).into_owned()) }).collect()
 }
-/// A pipe or a local socket that holds this much takes no more until somebody reads. Android stops much earlier (64 and 212 KiB).
 /// The error that says so
 pub const MADE: i32 = 4000;
-pub const FULL: usize = 1 << 20;
+/// A pipe or a local socket that holds this much takes no more until somebody reads. Android stops much earlier (64 and 212 KiB), and so does a program with a process of its own
+/// (host/src/prog.rs): what it has got rid of it takes for read.
+pub static FULL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1 << 20);
+fn full() -> usize { FULL.load(std::sync::atomic::Ordering::Relaxed) }
 /// So much of an archive is read before its pages go.
 const PIECE: usize = 1 << 20;
 /// An archive member that becomes a file when somebody opens it.
@@ -645,9 +693,27 @@ pub struct Lazy { pub data: &'static [u8], pub deflated: bool, pub size: u64, /*
 pub struct OpenFile { pub kind: FKind, pub pos: u64, pub flags: i32, pub path: String }
 pub type Fd = Rc<RefCell<OpenFile>>;
 impl OpenFile {
-    pub fn room(&self) -> bool { match &self.kind { FKind::Chan(_, Some(q)) => Rc::strong_count(q) == 1 || q.borrow().len() < FULL, FKind::Pty(e) => e.room(), _ => true } }
+    pub fn room(&self) -> bool { match &self.kind { FKind::Chan(_, Some(q)) => Rc::strong_count(q) == 1 || q.borrow().len() < full(), FKind::Pty(e) => e.room(), _ => true } }
     pub fn tty(&self) -> Option<&crate::pty::End> { if let FKind::Pty(e) = &self.kind { Some(e) } else { None } }
     pub fn patient(&self) -> bool { self.flags & O_NONBLOCK == 0 }
+    /// May it be mapped like that? Then the file of the storage behind it. What may only be read is not written by way of memory that others see
+    pub fn place(&self, fs: &mut dyn Fs, prot: i32, shared: bool, len: u64) -> Result<u32, i32> {
+        let write = shared && prot & 2 != 0;
+        match &self.kind {
+            FKind::File(_) | FKind::Mem(_) if write && self.flags & 3 == 0 => Err(EACCES),
+            FKind::File(h) => Ok(*h),
+            FKind::Mem(m) if m.dev => {
+                let n = fs.fstat(m.h)?.size;
+                if n == 0 || len > n + 4095 & !4095 { return Err(EINVAL); }
+                if prot & 7 & !m.prot.get() != 0 { return Err(EPERM); }
+                m.mapped.set(true);
+                Ok(m.h)
+            }
+            FKind::Mem(m) if write && m.sealed(WRITE) => Err(EPERM),
+            FKind::Mem(m) => Ok(m.h),
+            _ => Err(19),
+        }
+    }
     /// shutdown(2) of a local connection: 0 ends reading, 1 writing, 2 both.
     pub fn shut(&mut self, how: i32) -> i64 {
         match &mut self.kind { FKind::Chan(i, o) => { if how != 1 { *i = Some(Default::default()); } if how != 0 { *o = None; } 0 } FKind::Unix(_) => 0, _ => -88 }
@@ -665,12 +731,14 @@ impl Trail {
 fn told(p: &str) -> bool { !["/system/", "/apex/", "/proc/", "/sys/", "/dev/"].iter().any(|x| p.starts_with(x)) }
 /// Open files that travel with a message through a local connection: which queue, how many bytes are before the message, how long it is
 pub struct Gift { of: std::rc::Weak<RefCell<VecDeque<u8>>>, ahead: usize, len: usize, fds: Vec<Fd> }
-pub struct Files { flocks: Vec<(u64, std::rc::Weak<RefCell<OpenFile>>, bool)>, ptys: Vec<std::rc::Weak<crate::pty::Pty>>, pub gifts: Vec<Gift>, /* connections of the machine that nobody has any more: `wake_io` ends them */ pub lost: Vec<i32>, given: Option<Vec<Fd>>, pub options: Vec<(std::rc::Weak<RefCell<OpenFile>>, i32, i32, u64)>, /* the thread that opens next, if it can come back (`Fs::patience`) */ pub patient: Option<u32>, pub trail: Trail, pub fs: Box<dyn Fs>, pub fds: Vec<Option<Fd>>, pub synth: BTreeMap<String, Rc<Vec<u8>>>, pub lazy: BTreeMap<String, Lazy>, pub now: u64, /* something was written to one of ours: who waits for it has to look */ pub stirred: bool, /* what happens to files */ pub watch: Rc<Watch>, pipes: BTreeMap<u64, Pipe>, unix: BTreeMap<Vec<u8>, std::rc::Weak<Door>>, /* who listens to which port, and where to look for the next free one */ ports: BTreeMap<u16, std::rc::Weak<Door>>, port: u16 }
+pub struct Files { /* how many files without a name there were */ mems: u64, /* who opens something now, and what others than the app have open (realm.rs) */ pub realm: u16, own: Vec<(i32, u16)>, /* how often something has happened to them that others may have waited for */ pub news: u64, /* inputs that another process has to fetch (host/src/prog.rs) */ pub far: Vec<Far>, flocks: Vec<(u64, std::rc::Weak<RefCell<OpenFile>>, bool)>, ptys: Vec<std::rc::Weak<crate::pty::Pty>>, pub gifts: Vec<Gift>, /* connections of the machine that nobody has any more: `wake_io` ends them */ pub lost: Vec<i32>, /* what jobs of the shell have let go (adb/exec.rs) */ pub left: Rc<RefCell<Vec<Fd>>>, given: Option<Vec<Fd>>, pub options: Vec<(std::rc::Weak<RefCell<OpenFile>>, i32, i32, u64)>, /* the thread that opens next, if it can come back (`Fs::patience`) */ pub patient: Option<u32>, pub trail: Trail, pub fs: Box<dyn Fs>, pub fds: Vec<Option<Fd>>, pub synth: BTreeMap<String, Rc<Vec<u8>>>, pub lazy: BTreeMap<String, Lazy>, pub now: u64, /* something was written to one of ours: who waits for it has to look */ pub stirred: bool, /* what happens to files */ pub watch: Rc<Watch>, pipes: BTreeMap<u64, Pipe>, unix: BTreeMap<Vec<u8>, std::rc::Weak<Door>>, /* who listens to which port, and where to look for the next free one */ ports: BTreeMap<At, std::rc::Weak<Door>>, pub port: u16 }
+/// `want`: somebody has found it empty; `asked`: that is known where it comes from
+pub struct Far { pub kind: u8, pub q: Queue, pub want: std::cell::Cell<bool>, pub asked: bool }
 impl Default for Files { fn default() -> Files { Files::new(Box::new(MemFs::new())) } }
 impl Files {
     pub fn new(fs: Box<dyn Fs>) -> Files {
         let mk = |k| Some(Rc::new(RefCell::new(OpenFile { kind: k, pos: 0, flags: 2, path: String::new() })));
-        Files { flocks: vec![], ptys: vec![], gifts: vec![], lost: vec![], given: None, options: vec![], patient: None, trail: Trail::default(), fs, fds: vec![mk(FKind::Null), mk(FKind::Log(4)), mk(FKind::Log(5))], synth: BTreeMap::new(), lazy: BTreeMap::new(), now: 0, stirred: false, watch: Default::default(), pipes: BTreeMap::new(), unix: BTreeMap::new(), ports: BTreeMap::new(), port: 0 }
+        Files { mems: 0, news: 0, realm: 0, own: vec![], far: vec![], flocks: vec![], ptys: vec![], gifts: vec![], lost: vec![], left: Default::default(), given: None, options: vec![], patient: None, trail: Trail::default(), fs, fds: vec![mk(FKind::Null), mk(FKind::Log(4)), mk(FKind::Log(5))], synth: BTreeMap::new(), lazy: BTreeMap::new(), now: 0, stirred: false, watch: Default::default(), pipes: BTreeMap::new(), unix: BTreeMap::new(), ports: BTreeMap::new(), port: 0 }
     }
     // ---- inotify ----
     pub fn ear(&mut self, flags: i32) -> i32 { let e = self.watch.ear(); self.add(OpenFile { kind: FKind::Ear(e), pos: 0, flags, path: String::new() }) }
@@ -707,15 +775,20 @@ impl Files {
     pub fn unix_connect(&mut self, fd: i32, name: &[u8]) -> Result<(), i32> {
         self.door(fd)?;
         let key = match self.unix_path(name) { Some(p) => { self.stat(&p, true)?; self.real(&p).into_bytes() } None => name.to_vec() };
-        let d = self.unix.get(&key).and_then(|w| w.upgrade()).ok_or(111)?;
-        let (x, y): (Rc<RefCell<VecDeque<u8>>>, Rc<RefCell<VecDeque<u8>>>) = Default::default();
-        let name = String::from_utf8_lossy(&d.name.borrow()).into_owned();
-        d.wait.borrow_mut().push_back((FKind::Chan(Some(x.clone()), Some(y.clone())), format!("unix 0{name}")));
+        let (kind, name) = self.unix_dial(&key).ok_or(111)?;
         let f = self.get(fd)?;
         let mut f = f.borrow_mut();
-        f.kind = FKind::Chan(Some(y), Some(x));
-        f.path = format!("unix 1{name}");
+        (f.kind, f.path) = (kind, format!("unix 1{name}"));
         Ok(())
+    }
+    /// Our end of a new connection to who has this name, and its name as it was said
+    fn unix_dial(&mut self, key: &[u8]) -> Option<(FKind, String)> {
+        let d = self.unix.get(key)?.upgrade()?;
+        let (x, y): (Queue, Queue) = Default::default();
+        let name = String::from_utf8_lossy(&d.name.borrow()).into_owned();
+        d.wait.borrow_mut().push_back((FKind::Chan(Some(x.clone()), Some(y.clone())), format!("unix 0{name}")));
+        self.stirred = true;
+        Some((FKind::Chan(Some(y), Some(x)), name))
     }
     /// The name of a local socket or of its other side, empty if it has none. None: it is something else.
     pub fn unix_end(&self, fd: i32, peer: bool) -> Option<Vec<u8>> {
@@ -730,58 +803,60 @@ impl Files {
     }
     /// Ok(None): nobody is there yet
     pub fn unix_accept(&mut self, fd: i32, flags: i32) -> Result<Option<i32>, i32> {
-        let k = self.door(fd)?.wait.borrow_mut().pop_front();
+        let k = self.door(fd)?.next();
         // whoever comes next is news for those who only hear of changes, even if nobody has looked since (EPOLLET)
         self.get(fd)?.borrow_mut().pos += 1;
         Ok(k.map(|(kind, path)| self.add(OpenFile { kind, pos: 0, flags: 2 | flags, path })))
     }
     // ---- servers of the internet: apps have them for themselves (players do, to keep what they play), and nobody outside of the device can reach them ----
     /// The addresses that a socket has as far as they are known here: its own one or that of the other side
-    pub fn tcp_end(&self, fd: i32, peer: bool) -> Option<At> {
-        let f = self.get(fd).ok()?;
-        let f = f.borrow();
-        let mut w = f.path.strip_prefix("tcp ")?.split(' ').skip(if peer { 2 } else { 0 });
-        Some((w.next()?.parse::<std::net::Ipv4Addr>().ok()?.octets(), w.next()?.parse().ok()?))
+    pub fn tcp_end(&self, fd: i32, peer: bool) -> Option<(Vec<u8>, u16)> { let f = self.get(fd).ok()?; let a = end(&f.borrow().path, peer)?; Some((seen(a.0), a.1)) }
+    /// Has somebody this port? Each address has ports of its own. `me`: this one does not count
+    fn taken(&self, at: At, me: Option<&Fd>) -> bool {
+        let same = |a: At| a.1 == at.1 && (a.0 == at.0 || a.0 == [0; 4] || at.0 == [0; 4]);
+        self.ports.iter().any(|(a, d)| same(*a) && d.strong_count() > 0) || self.fds.iter().flatten().any(|o| !me.is_some_and(|f| Rc::ptr_eq(o, f)) && { let o = o.borrow(); end(&o.path, true).is_none() && end(&o.path, false).is_some_and(same) })
     }
-    /// Give it a name. With port 0 some free one is taken.
+    /// Give it a name. With port 0 one is taken that is free at all addresses.
     pub fn tcp_bind(&mut self, fd: i32, at: At) -> Result<(), i32> {
         let f = self.get(fd)?;
-        let taken = |s: &Files, p: u16| s.ports.get(&p).is_some_and(|w| w.strong_count() > 0) || s.fds.iter().flatten().any(|o| !Rc::ptr_eq(o, &f) && o.borrow().path.strip_prefix("tcp ").is_some_and(|x| x.split(' ').count() == 2 && x.ends_with(&format!(" {p}"))));
         let port = match at.1 {
-            0 => { let n = 28_000; (0..n).map(|i| 32_768 + (self.port as u32 + i) % n).find(|p| !taken(self, *p as u16)).ok_or(98)? as u16 }
-            p if taken(self, p) => return Err(98),
+            0 => { let n = 28_000; (0..n).map(|i| (32_768 + (self.port as u32 + i) % n) as u16).find(|p| !self.taken(([0; 4], *p), Some(&f))).ok_or(98)? }
+            _ if self.taken(at, Some(&f)) => return Err(98),
             p => p,
         };
         if at.1 == 0 { self.port = port - 32_768 + 1; }
-        f.borrow_mut().path = ends(&(at.0, port), &(at.0, port)).splitn(4, ' ').take(3).collect::<Vec<_>>().join(" ");
+        f.borrow_mut().path = named(&(at.0, port));
         Ok(())
     }
     /// Let others in. Returns the connection of the machine that is not needed for this.
     pub fn tcp_listen(&mut self, fd: i32) -> Result<Option<i32>, i32> {
         if self.tcp_end(fd, false).is_none() { self.tcp_bind(fd, ([0; 4], 0))?; }
-        let port = self.tcp_end(fd, false).ok_or(EINVAL)?.1;
         let f = self.get(fd)?;
         let h = match f.borrow().kind { FKind::Net(h) => h, FKind::Unix(_) => return Ok(None), _ => return Err(EINVAL) };
+        let at = end(&f.borrow().path, false).ok_or(EINVAL)?;
         let d: Rc<Door> = Default::default();
-        self.ports.insert(port, Rc::downgrade(&d));
+        self.opened(at, &d);
         f.borrow_mut().kind = FKind::Unix(d);
         Ok(Some(h))
     }
-    /// Somebody who is not an app listens at this port of the device (`adb reverse`), or at a free one (0): the descriptor and the port
-    pub fn tcp_serve(&mut self, port: u16) -> Result<(i32, u16), i32> {
+    fn opened(&mut self, at: At, d: &Rc<Door>) { self.ports.retain(|_, d| d.strong_count() > 0); self.ports.insert(at, Rc::downgrade(d)); }
+    /// Somebody who is not an app listens there (`adb reverse`), or at a free port (0): the descriptor and the port
+    pub fn tcp_serve(&mut self, at: At) -> Result<(i32, u16), i32> {
         let fd = self.unix(2);
-        if let Err(e) = self.tcp_bind(fd, ([127, 0, 0, 1], port)) { let _ = self.close(fd); return Err(e); }
+        if let Err(e) = self.tcp_bind(fd, at) { let _ = self.close(fd); return Err(e); }
         let port = self.tcp_end(fd, false).ok_or(EINVAL)?.1;
         let d = self.door(fd)?;
-        self.ports.insert(port, Rc::downgrade(&d));
+        self.opened((at.0, port), &d);
         Ok((fd, port))
     }
+    /// Who listens there? First who has just this address, then who has all of them. Then anybody with this port: not every app asks for the address that its server has.
+    fn who(&self, to: &At) -> Option<Rc<Door>> { self.ports.iter().filter(|(a, _)| a.1 == to.1).filter_map(|(a, d)| Some((a.0 != to.0, a.0 != [0; 4], d.upgrade()?))).min_by_key(|x| (x.0, x.1)).map(|x| x.2) }
     /// Is there somebody within the device who listens there? Then that is a connection now, and the one of the machine is not needed.
     pub fn tcp_connect(&mut self, fd: i32, ip: &[u8], port: u16) -> Option<i32> {
         let f = self.get(fd).ok()?;
         let h = if let FKind::Net(h) = f.borrow().kind { h } else { return None };
-        let at = (v4(ip)?, port);
-        if self.ports.get(&port)?.strong_count() == 0 || at.0[0] != 127 && at.0 != [0; 4] && at.0 != WLAN { return None; }
+        let at = (v4(ip).filter(|ip| here(*ip))?, port);
+        self.who(&at)?;
         if self.tcp_end(fd, false).is_none() { self.tcp_bind(fd, (at.0, 0)).ok()?; }
         let from = (at.0, self.tcp_end(fd, false)?.1);
         let k = self.dial(&from, &at)?;
@@ -791,19 +866,46 @@ impl Files {
     }
     /// Our end of a new connection to who listens to this port
     pub fn dial(&mut self, from: &At, to: &At) -> Option<FKind> {
-        let d = self.ports.get(&to.1)?.upgrade()?;
-        let (x, y): (Rc<RefCell<VecDeque<u8>>>, Rc<RefCell<VecDeque<u8>>>) = Default::default();
+        let d = self.who(to)?;
+        let (x, y): (Queue, Queue) = Default::default();
         d.wait.borrow_mut().push_back((FKind::Chan(Some(x.clone()), Some(y.clone())), ends(to, from)));
         self.stirred = true;
         Some(FKind::Chan(Some(y), Some(x)))
     }
+    // ---- the same servers for all processes of the device: see adb/kin.rs ----
+    /// Who listens, by names that `stand` and `call` understand. (Under /dev are services, which each process has for itself.)
+    pub fn doors(&self) -> Vec<(String, Rc<Door>)> {
+        let local = self.unix.iter().filter(|(n, _)| !n.starts_with(b"/dev/") && !n.contains(&b'\n')).filter_map(|(n, d)| Some((String::from_utf8(n.clone()).ok()?, d.upgrade()?)));
+        self.ports.iter().filter_map(|(a, d)| Some((named(a), d.upgrade()?))).chain(local).collect()
+    }
+    /// Somebody in another process listens there, and here it is as if they did. None: somebody here has that already.
+    pub fn stand(&mut self, name: &str) -> Option<Rc<Door>> {
+        let d: Rc<Door> = Default::default();
+        if let Some(at) = end(name, false) { if self.taken(at, None) { return None; } self.opened(at, &d); return Some(d); }
+        if self.unix.get(name.as_bytes()).is_some_and(|d| d.strong_count() > 0) { return None; }
+        *d.name.borrow_mut() = name.into();
+        self.unix.insert(name.into(), Rc::downgrade(&d));
+        Some(d)
+    }
+    /// Somebody in another process connects to this name; for one of the internet it says between whom the connection is, as `Door::next` has it. Our end of it
+    pub fn call(&mut self, name: &str) -> Option<FKind> { match end(name, true) { Some(from) => self.dial(&from, &end(name, false)?), None => self.unix_dial(name.as_bytes()).map(|x| x.0) } }
     /// What takes the place of a connection that is about to be closed: it has ended. Who waits for it sees that, and nobody else gets its number meanwhile.
     pub fn over() -> Fd { Rc::new(RefCell::new(OpenFile { kind: FKind::Chan(Some(Default::default()), None), pos: 0, flags: 2, path: String::new() })) }
+    /// Those that somebody of this realm has opened and nobody has closed
+    pub fn of(&self, realm: u16) -> Vec<i32> { self.own.iter().filter(|x| x.1 == realm).map(|x| x.0).collect() }
     pub fn add(&mut self, f: OpenFile) -> i32 { self.add_fd(Rc::new(RefCell::new(f))) }
-    pub fn add_fd(&mut self, f: Fd) -> i32 {
-        let i = self.fds.iter().position(|x| x.is_none()).unwrap_or_else(|| { self.fds.push(None); self.fds.len() - 1 });
-        self.fds[i] = Some(f);
+    pub fn add_fd(&mut self, f: Fd) -> i32 { self.add_from(f, 0) }
+    /// It gets the first free number from there on: a shell keeps what it puts aside at 10 and above, out of the way of its scripts.
+    pub fn add_from(&mut self, f: Fd, low: usize) -> i32 {
+        let n = self.fds.len();
+        let i = self.fds.iter().skip(low).position(|x| x.is_none()).map_or(n.max(low), |i| low + i);
+        if i >= n { self.fds.resize_with(i + 1, || None); }
+        self.set(i, f);
         i as i32
+    }
+    pub fn set(&mut self, i: usize, f: Fd) {
+        self.fds[i] = Some(f);
+        if self.realm != 0 { self.own.push((i as i32, self.realm)); }
     }
     /// What a program said about a socket (level, name, value): nothing is done with most of it, but it is asked for again.
     pub fn set_option(&mut self, fd: i32, level: i32, name: i32, v: u64) {
@@ -814,14 +916,62 @@ impl Files {
     pub fn option(&self, fd: i32, level: i32, name: i32) -> Option<u64> { if self.options.is_empty() { return None; } let f = self.get(fd).ok()?; self.options.iter().find(|o| o.0.as_ptr() == Rc::as_ptr(&f) && (o.1, o.2) == (level, name)).map(|o| o.3) }
     /// Room for what will be written: the file gets that long, if the disk has so much left
     pub fn reserve(&mut self, fd: i32, at: i64, len: i64) -> Result<(), i32> {
-        let f = self.get(fd)?;
-        let h = if let FKind::File(h) = f.borrow().kind { h } else { return Err(19) };
+        if !match &self.get(fd)?.borrow().kind { FKind::File(_) => true, FKind::Mem(m) => !m.dev, _ => false } { return Err(19); }
         let Some(end) = at.checked_add(len).filter(|_| at >= 0 && len > 0) else { return Err(22) };
-        let n = self.fs.fstat(h)?.size;
+        let n = self.fstat(fd)?.size;
         if end as u64 <= n { return Ok(()); }
         if end as u64 - n > self.fs.space().0 { return Err(28); }
-        self.fs.truncate(h, end as u64)
+        self.truncate(fd, end as u64)
     }
+    /// ftruncate(2)
+    pub fn truncate(&mut self, fd: i32, n: u64) -> Result<(), i32> {
+        let f = self.get(fd)?;
+        let f = f.borrow();
+        let h = match &f.kind {
+            FKind::File(h) => *h,
+            FKind::Mem(m) if !m.dev && f.flags & 3 != 0 => { let is = self.fs.fstat(m.h)?.size; if n < is && m.sealed(SHRINK) || n > is && m.sealed(GROW) { return Err(EPERM); } m.h }
+            _ => return Err(EINVAL),
+        };
+        self.fs.truncate(h, n)
+    }
+    /// How much there is to read. (Where a device is asked for its size it says 0.)
+    pub fn length(&mut self, fd: i32) -> Result<u64, i32> { if let FKind::Mem(m) = &self.get(fd)?.borrow().kind { return self.fs.fstat(m.h).map(|s| s.size); } self.fstat(fd).map(|s| s.size) }
+    // ---- shared memory ----
+    /// A file without a name, for as long as it is open. The storage knows by the one that it has for a moment what it is for (host/src/disk.rs).
+    pub fn nameless(&mut self) -> Result<u32, i32> {
+        let _ = self.fs.mkdir("/data/local/tmp");
+        loop {
+            self.mems += 1;
+            let p = format!("/data/local/tmp/.memfd{}", self.mems);
+            // (another process of the device may be at the same number)
+            match self.fs.open(&p, 2 | O_CREAT | O_EXCL, 0o600) { Err(EEXIST) => {} r => { let h = r?; let _ = self.fs.remove(&p, None); return Ok(h); } }
+        }
+    }
+    fn mem(&mut self, dev: bool, name: &str, seals: u32) -> Result<FKind, i32> { Ok(FKind::Mem(Rc::new(Mem { h: self.nameless()?, dev, name: RefCell::new(name.into()), prot: Cell::new(7), seals: Cell::new(seals), mapped: Cell::new(false) }))) }
+    /// memfd_create(2). (1: it is closed for other programs, 2: it may get seals, 4: large pages, which there are none of)
+    pub fn memfd(&mut self, name: &str, flags: u32) -> Result<i32, i32> {
+        if flags & !7 != 0 || name.len() > 249 { return Err(EINVAL); }
+        let kind = self.mem(false, name, if flags & 2 != 0 { 0 } else { SEAL })?;
+        Ok(self.add(OpenFile { kind, pos: 0, flags: 2, path: format!("/memfd:{name} (deleted)") }))
+    }
+    /// The seals that it has, after it has got these. Only memory of memfd_create has any, and that is how libraries know it.
+    pub fn seals(&mut self, fd: i32, more: Option<u32>) -> Result<u32, i32> {
+        let f = self.get(fd)?;
+        let f = f.borrow();
+        let FKind::Mem(m) = &f.kind else { return Err(EINVAL) };
+        if m.dev { return Err(EINVAL); }
+        if let Some(s) = more {
+            if f.flags & 3 == 0 { return Err(EPERM); }
+            if s & !31 != 0 { return Err(EINVAL); }
+            if m.sealed(SEAL) { return Err(EPERM); }
+            m.seals.set(m.seals.get() | s);
+        }
+        Ok(m.seals.get())
+    }
+    /// The memory of /dev/ashmem that is open there
+    pub fn ashmem(&self, fd: i32) -> Option<Rc<Mem>> { match &self.get(fd).ok()?.borrow().kind { FKind::Mem(m) if m.dev => Some(m.clone()), _ => None } }
+    /// What /proc/self/fd/N means although no path leads there
+    fn unnamed(&self, p: &str) -> Option<Rc<Mem>> { match &self.get(numbered(p)?).ok()?.borrow().kind { FKind::Mem(m) if !m.dev => Some(m.clone()), _ => None } }
     pub fn get(&self, fd: i32) -> Result<Fd, i32> { if fd < 0 { return Err(EBADF); } self.fds.get(fd as usize).and_then(|x| x.clone()).ok_or(EBADF) }
     /// A library that lies in its archive as it is, at the beginning of a page, is read from there, as on a phone. None: it has to be written out, or is already.
     fn within(&mut self, path: &str) -> Option<u32> {
@@ -888,9 +1038,13 @@ impl Files {
             }
         }
     }
+    /// This program sits in front of a terminal: whoever asks finds it as /dev/pts/0 and /dev/tty.
+    pub fn terminal(&mut self, p: &Rc<crate::pty::Pty>) { self.ptys = vec![Rc::downgrade(p)]; }
+    /// The names in /dev/pts
+    pub fn terminals(&self) -> Vec<String> { self.ptys.iter().enumerate().filter(|p| p.1.strong_count() != 0).map(|p| p.0.to_string()).collect() }
     /// The file that /proc/self/fd/N means: how somebody who was handed an open file finds its path
     pub fn behind(&self, p: &str) -> Option<String> {
-        let f = self.get(p.strip_prefix("/proc/self/fd/").or_else(|| p.strip_prefix("/dev/fd/"))?.parse().ok()?).ok()?;
+        let f = self.get(numbered(p)?).ok()?;
         let s = f.borrow().path.clone();
         if s.is_empty() { None } else { Some(s) }
     }
@@ -925,6 +1079,13 @@ impl Files {
         Ok(FKind::Chan(r.then(|| q.clone()), w.then_some(q)))
     }
     pub fn open(&mut self, path: &str, flags: i32, mode: u32) -> Result<i32, i32> {
+        // the same memory once more, with a place and rights of its own
+        if let Some(m) = self.unnamed(path) {
+            let path = m.called();
+            let fd = self.add(OpenFile { kind: FKind::Mem(m), pos: 0, flags: flags & !(O_CREAT | O_EXCL | O_TRUNC), path });
+            if flags & O_TRUNC != 0 && flags & 3 != 0 { if let Err(e) = self.truncate(fd, 0) { let _ = self.close(fd); return Err(e); } }
+            return Ok(fd);
+        }
         if let Some(p) = self.behind(path) { return self.open(&p, flags & !0o300, mode); }
         // (one that has to be new, or no link, is left for the storage to refuse)
         let way = self.fs.way(path, flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL)?;
@@ -938,7 +1099,10 @@ impl Files {
             "/dev/null" => FKind::Null,
             "/dev/zero" => FKind::Zero,
             "/dev/urandom" | "/dev/random" => FKind::Random,
+            "/dev/ashmem" | ASHMEM => self.mem(true, "", 0)?,
             "/dev/ptmx" => { let n = self.ptys.iter().position(|p| p.strong_count() == 0).unwrap_or(self.ptys.len()); let p = crate::pty::Pty::new(n as u32); if n == self.ptys.len() { self.ptys.push(Rc::downgrade(&p)); } else { self.ptys[n] = Rc::downgrade(&p); } FKind::Pty(crate::pty::End::new(&p, true)) }
+            // the terminal of a program that has a process of its own
+            "/dev/tty" => match self.ptys.first().and_then(|p| p.upgrade()).filter(|p| p.far) { Some(p) => FKind::Pty(crate::pty::End::new(&p, false)), None => return Err(6) },
             _ if path.starts_with("/dev/pts/") => match path[9..].parse::<usize>().ok().and_then(|n| self.ptys.get(n)?.upgrade()) { Some(p) => FKind::Pty(crate::pty::End::new(&p, false)), None => return Err(ENOENT) },
             p => {
                 if let Some(b) = self.synth.get(p) { FKind::Bytes(b.clone()) }
@@ -965,7 +1129,8 @@ impl Files {
     pub fn close(&mut self, fd: i32) -> Result<(), i32> {
         let f = self.get(fd)?;
         self.fds[fd as usize] = None;
-        if !self.flocks.is_empty() || !matches!(f.borrow().kind, FKind::File(_) | FKind::Dir | FKind::Bytes(_)) { self.stirred = true; }
+        if !self.own.is_empty() { self.own.retain(|x| x.0 != fd); }
+        if !self.flocks.is_empty() || !matches!(f.borrow().kind, FKind::File(_) | FKind::Dir | FKind::Bytes(_) | FKind::Mem(_)) { self.stirred = true; }
         self.end(f, false);
         if !self.gifts.is_empty() { self.stale(); }
         Ok(())
@@ -976,6 +1141,7 @@ impl Files {
         if Rc::strong_count(&f) != 1 { return; }
         let to = match &f.borrow().kind {
             FKind::File(h) => { self.fs.close(*h); return; }
+            FKind::Mem(m) => { if Rc::strong_count(m) == 1 { self.fs.close(m.h); } return; }
             FKind::Net(h) => { if gift { self.lost.push(*h); } return; }
             FKind::Chan(Some(q), _) if !self.gifts.is_empty() => Some(Rc::downgrade(q)),
             _ => None,
@@ -1028,20 +1194,20 @@ impl Files {
                 if pos == 0 && told(&f.path) || r.is_err() { self.trail.add(format!("read {} at {pos}: {} of {}{}", f.path, r.map_or_else(|e| format!("error {e}"), |n| n.to_string()), b.len(), r.map_or(String::new(), |n| b[..n.min(16)].iter().map(|c| format!(" {c:02x}")).collect()))); }
                 r?
             }
+            FKind::Mem(m) => self.fs.read(m.h, pos, b)?,
             FKind::Null | FKind::Log(_) => 0,
             FKind::Made(_) => return Err(MADE),
             FKind::Zero => { b.fill(0); b.len() }
             FKind::Random => { rnd(b); b.len() }
             FKind::Bytes(d) => { let s = (pos as usize).min(d.len()); let k = b.len().min(d.len() - s); b[..k].copy_from_slice(&d[s..s + k]); k }
             FKind::Chan(Some(q), _) => {
-                let eof = Rc::strong_count(q) == 1;
+                if q.borrow().is_empty() { let eof = Rc::strong_count(q) == 1; if !eof { self.dry(q); } return Ok(eof.then_some(0)); }
                 let mut q = q.borrow_mut();
-                if q.is_empty() { return if eof { Ok(Some(0)) } else { Ok(None) }; }
                 let k = b.len().min(q.len());
-                let full = q.len() >= FULL;
+                let was = q.len() >= full();
                 for x in b[..k].iter_mut() { *x = q.pop_front().unwrap(); }
                 // who waits for room has to look
-                if full && q.len() < FULL { self.stirred = true; }
+                if was && q.len() < full() { self.stirred = true; }
                 drop(q);
                 if let (false, FKind::Chan(Some(q), _)) = (self.gifts.is_empty(), &f.kind) { let q = Rc::downgrade(q); self.passed(&q, k); }
                 return Ok(Some(k));
@@ -1049,8 +1215,10 @@ impl Files {
             FKind::Event(v) => {
                 if b.len() < 8 { return Err(EINVAL); }
                 if *v == 0 { return Ok(None); }
-                b[..8].copy_from_slice(&v.to_le_bytes());
-                *v = 0;
+                // (a semaphore gives one at a time)
+                let n = if f.flags & 1 != 0 { 1 } else { *v };
+                b[..8].copy_from_slice(&n.to_le_bytes());
+                *v -= n;
                 return Ok(Some(8));
             }
             FKind::Timer(at, iv) => {
@@ -1087,6 +1255,14 @@ impl Files {
         let app = f.flags & O_APPEND != 0;
         let n = match &mut f.kind {
             FKind::File(h) => { if app && at.is_none() { pos = self.fs.fstat(*h)?.size; } self.fs.write(*h, pos, b)? }
+            // (into that of the device one writes by way of a map only)
+            FKind::Mem(m) if m.dev => return Err(EINVAL),
+            FKind::Mem(m) if f.flags & 3 != 0 => {
+                let end = self.fs.fstat(m.h)?.size;
+                if app && at.is_none() { pos = end; }
+                if m.sealed(WRITE) || m.sealed(GROW) && pos + b.len() as u64 > end { return Err(EPERM); }
+                self.fs.write(m.h, pos, b)?
+            }
             FKind::Null | FKind::Zero | FKind::Random | FKind::Log(_) | FKind::Tun => b.len(),
             FKind::Made(_) => return Err(MADE),
             FKind::Chan(_, Some(q)) if Rc::strong_count(q) == 1 => return Err(EPIPE),
@@ -1095,9 +1271,9 @@ impl Files {
                 // for an epoll that looks for edges a refusal is news, too
                 f.pos += 1 << 32;
                 let mut q = q.borrow_mut();
-                if q.len() >= FULL { return Err(EAGAIN); }
+                if q.len() >= full() { return Err(EAGAIN); }
                 // who is ready to wait gets rid of all at once, others of what there is room for; a little is never cut in two
-                let k = if f.flags & O_NONBLOCK != 0 && !whole { b.len().min((FULL - q.len()).max(4096)) } else { b.len() };
+                let k = if f.flags & O_NONBLOCK != 0 && !whole { b.len().min((full() - q.len()).max(4096)) } else { b.len() };
                 q.extend(&b[..k]);
                 self.stirred = true;
                 return Ok(k);
@@ -1126,10 +1302,14 @@ impl Files {
     /// The path of a file without links in it
     pub fn real(&self, p: &str) -> String { self.fs.way(p, true).ok().flatten().unwrap_or_else(|| norm(p)) }
     pub fn stat(&mut self, p: &str, follow: bool) -> Result<Stat, i32> {
+        if follow && self.unnamed(p).is_some() { return self.fstat(numbered(p).unwrap()); }
         if let Some(p) = self.behind(p) { return if follow { self.stat(&p, true) } else { Ok(Stat { mode: 0o120777, size: 64, mtime: 0, ino: 6, nlink: 1 }) }; }
         let way = self.fs.way(p, follow)?;
         let p = way.as_deref().unwrap_or(p);
-        if p.starts_with("/dev/") { return Ok(Stat { mode: 0o020666, size: 0, mtime: 0, ino: 5, nlink: 1 }); }
+        if p.starts_with("/dev/") {
+            let there = p.strip_prefix("/dev/pts/").is_none_or(|n| self.terminals().iter().any(|t| t == n));
+            return device(p).filter(|_| there).map(|ino| Stat { mode: S_CHR | 0o666, size: 0, mtime: 0, ino, nlink: 1 }).ok_or(ENOENT);
+        }
         if let Some(b) = self.synth.get(p) { return Ok(Stat { mode: S_REG | 0o444, size: b.len() as u64, mtime: 0, ino: Rc::as_ptr(b) as *const u8 as u64 >> 3, nlink: 1 }); }
         // (with detours in its name, too, as `open` finds it)
         let q = if self.lazy.is_empty() || !p.contains("/.") && !p.contains("//") { std::borrow::Cow::Borrowed(p) } else { norm(p).into() };
@@ -1146,17 +1326,23 @@ impl Files {
             FKind::File(h) => self.fs.fstat(*h)?,
             FKind::Dir => self.fs.stat(&f.path, true)?,
             FKind::Bytes(b) => Stat { mode: S_REG | 0o444, size: b.len() as u64, mtime: 0, ino: Rc::as_ptr(b) as *const u8 as u64 >> 3, nlink: 1 },
-            FKind::Chan(..) => Stat { mode: 0o010600, size: 0, mtime: 0, ino: 9, nlink: 1 },
+            // (both ends of a pipe have the same number)
+            FKind::Chan(r, w) => Stat { mode: if r.is_some() && w.is_some() { 0o140777 } else { 0o010600 }, size: 0, mtime: 0, ino: r.as_ref().or(w.as_ref()).map_or(9, |q| Rc::as_ptr(q) as *const u8 as u64 >> 3), nlink: 1 },
             FKind::Made(m) => Stat { mode: S_REG | 0o600, size: m.size.get(), mtime: 0, ino: Rc::as_ptr(m) as *const u8 as u64 >> 3, nlink: 1 },
-            FKind::Net(_) => Stat { mode: 0o140777, size: 0, mtime: 0, ino: 9, nlink: 1 },
-            _ => Stat { mode: 0o020666, size: 0, mtime: 0, ino: 5, nlink: 1 },
+            FKind::Net(_) | FKind::Unix(_) => Stat { mode: 0o140777, size: 0, mtime: 0, ino: 9, nlink: 1 },
+            FKind::Mem(m) if !m.dev => Stat { mode: S_REG | 0o777, nlink: 0, ..self.fs.fstat(m.h)? },
+            // (what is neither a file nor a device is of no kind)
+            FKind::Event(_) | FKind::Epoll(_) | FKind::Timer(..) | FKind::Ear(_) => Stat { mode: 0o600, size: 0, mtime: 0, ino: 5, nlink: 1 },
+            FKind::Pty(e) => Stat { mode: S_CHR | 0o666, size: 0, mtime: 0, ino: if e.master { 0x502 } else { 0x8800 + e.p.n as u64 }, nlink: 1 },
+            // (what an app says goes nowhere on a phone, so it finds /dev/null there)
+            _ => Stat { mode: S_CHR | 0o666, size: 0, mtime: 0, ino: device(&f.path).unwrap_or(0x103), nlink: 1 },
         })
     }
     pub fn seek(&mut self, fd: i32, off: i64, wh: i32) -> Result<u64, i32> {
         let f = self.get(fd)?;
         // apps ask FFmpeg's private questions with numbers of its own here and rely on the refusal
         if !(0..=4).contains(&wh) { return Err(EINVAL); }
-        let size = if wh >= 2 { self.fstat(fd)?.size as i64 } else { 0 };
+        let size = if wh >= 2 { self.length(fd)? as i64 } else { 0 };
         let mut f = f.borrow_mut();
         if matches!(f.kind, FKind::Chan(..) | FKind::Net(_) | FKind::Pty(_)) { return Err(ESPIPE); }
         // 3 and 4 look for data and for holes: there are none but the one at the end
@@ -1194,10 +1380,12 @@ impl Files {
     }
     /// When a timer goes off, for somebody who waits for it without asking again
     pub fn rings(&self, fd: i32) -> u64 { self.get(fd).map_or(u64::MAX, |f| if let FKind::Timer(at, _) = &f.borrow().kind { if *at != 0 { *at } else { u64::MAX } } else { u64::MAX }) }
+    /// Somebody would like to read what is not there yet. Out of another process it comes only then: what a program does not read stays there for others.
+    pub fn dry(&self, q: &Queue) { if let Some(x) = self.far.iter().find(|x| Rc::ptr_eq(&x.q, q)) { x.want.set(true); } }
     pub fn readable(&self, fd: i32) -> bool {
         match self.get(fd) {
             Err(_) => true,
-            Ok(f) => match &f.borrow().kind { FKind::Chan(Some(q), _) => !q.borrow().is_empty() || Rc::strong_count(q) == 1, FKind::Event(v) => *v > 0, FKind::Timer(at, _) => *at != 0 && self.now >= *at, FKind::Unix(d) => d.waiting(), FKind::Ear(e) => !e.borrow().news.is_empty(), FKind::Pty(e) => e.readable(), FKind::Net(_) | FKind::Epoll(_) | FKind::Tun => false, _ => true },
+            Ok(f) => match &f.borrow().kind { FKind::Chan(Some(q), _) => !q.borrow().is_empty() || Rc::strong_count(q) == 1 || { self.dry(q); false }, FKind::Event(v) => *v > 0, FKind::Timer(at, _) => *at != 0 && self.now >= *at, FKind::Unix(d) => d.waiting(), FKind::Ear(e) => !e.borrow().news.is_empty(), FKind::Pty(e) => e.readable(), FKind::Net(_) | FKind::Epoll(_) | FKind::Tun => false, _ => true },
         }
     }
 }
@@ -1250,6 +1438,45 @@ mod tests {
     use super::*;
     /// How many files are open below
     fn open(f: &mut Files) -> usize { (0..64).filter(|h| f.fs.fstat(*h).is_ok()).count() }
+    /// Shared memory lies in a file without a name, which goes with the last one who has it open. Rights and seals only become more strict.
+    #[test]
+    fn shared_memory() {
+        let mut m = MemFs::new();
+        m.mkdirs("/data/local");
+        let mut f = Files::new(Box::new(m));
+        let none = &mut |_: &mut [u8]| {};
+        let place = |f: &mut Files, fd, prot, len| { let g = f.get(fd).unwrap(); let r = g.borrow().place(&mut *f.fs, prot, true, len).map(|_| ()); r };
+        let m = f.memfd("a", 2).unwrap();
+        let by = format!("/proc/self/fd/{m}");
+        assert_eq!((f.truncate(m, 10), f.write(m, b"text", None), f.fstat(m).unwrap().size), (Ok(()), Ok(4), 10));
+        let r = f.open(&by, 0, 0).unwrap();
+        let mut b = [0; 4];
+        assert_eq!((f.read(r, &mut b, None, none), &b), (Ok(Some(4)), b"text"));
+        assert_eq!((place(&mut f, m, 3, 10), place(&mut f, r, 3, 10), place(&mut f, r, 1, 10), f.write(r, b"x", None), f.truncate(r, 0)), (Ok(()), Err(EACCES), Ok(()), Err(EBADF), Err(EINVAL)));
+        assert_eq!((f.seals(m, Some(SHRINK)), f.seals(r, Some(GROW)), f.seals(r, None)), (Ok(SHRINK), Err(EPERM), Ok(SHRINK)));
+        assert_eq!((f.open(&by, 1 | O_TRUNC, 0), f.truncate(m, 9), f.reserve(m, 0, 20), f.length(r)), (Err(EPERM), Err(EPERM), Ok(()), Ok(20)));
+        assert_eq!((f.seals(m, Some(WRITE | SEAL)), f.write(m, b"x", None), place(&mut f, m, 3, 10), f.seals(m, Some(GROW))), (Ok(SHRINK | WRITE | SEAL), Err(EPERM), Err(EPERM), Err(EPERM)));
+        // (one that nobody may seal, and one that begins anew)
+        let n = f.memfd("b", 0).unwrap();
+        assert_eq!((f.seals(n, None), f.seals(n, Some(SHRINK)), f.write(n, b"text", None)), (Ok(SEAL), Err(EPERM), Ok(4)));
+        let t = f.open(&format!("/proc/self/fd/{n}"), 1 | O_CREAT | O_TRUNC, 0).unwrap();
+        assert_eq!((f.length(n), f.stat(&by, true).map(|s| (s.mode, s.nlink)), f.stat(&by, false).map(|s| s.mode & 0o170000)), (Ok(0), Ok((S_REG | 0o777, 0)), Ok(S_LNK)));
+        assert_eq!(open(&mut f), 2);
+        for x in [m, n, t] { f.close(x).unwrap(); }
+        assert_eq!((open(&mut f), f.length(r)), (1, Ok(20)));
+        f.close(r).unwrap();
+        // the device
+        let d = f.open(ASHMEM, 2, 0).unwrap();
+        let g = f.ashmem(d).unwrap();
+        assert_eq!((place(&mut f, d, 1, 1), f.fs.truncate(g.h, 5000), f.length(d), f.fstat(d).unwrap().size), (Err(EINVAL), Ok(()), Ok(5000), 0));
+        assert_eq!((place(&mut f, d, 3, 8192), place(&mut f, d, 3, 8193), g.mapped.get(), f.write(d, b"x", None), f.truncate(d, 1), f.seals(d, None)), (Ok(()), Err(EINVAL), true, Err(EINVAL), Err(EINVAL), Err(EINVAL)));
+        assert_eq!((g.protect(1), g.protect(3), place(&mut f, d, 3, 10), place(&mut f, d, 1, 10), g.protect(0), g.protect(1), place(&mut f, d, 1, 10)), (Ok(()), Err(EINVAL), Err(EPERM), Ok(()), Ok(()), Err(EINVAL), Err(EPERM)));
+        let (s, w) = (f.fstat(d).unwrap(), f.stat("/dev/ashmem", true).unwrap());
+        assert_eq!((s.mode, s.dev(), f.stat("/dev/null", true).unwrap().dev(), f.fstat(1).unwrap().dev()), (w.mode, w.dev(), 0x103, 0x103));
+        drop(g);
+        f.close(d).unwrap();
+        assert_eq!((open(&mut f), f.list("/data/local/tmp").map_or(0, |l| l.len())), (0, 0));
+    }
     /// Files that were sent with a message are closed when nobody takes them: because somebody just reads, or because the other side has gone.
     #[test]
     fn gifts_that_nobody_takes() {
@@ -1330,22 +1557,26 @@ mod tests {
         assert_eq!((f.tcp_bind(s, ([127, 0, 0, 1], 0)), f.tcp_end(s, true)), (Ok(()), None));
         let (ip, port) = f.tcp_end(s, false).unwrap();
         // the name is taken before anybody listens, and nobody can be reached until then
-        assert_eq!((ip, port >= 32768, f.tcp_bind(t, (ip, port)), f.tcp_connect(c, &ip, port)), ([127, 0, 0, 1], true, Err(98), None));
+        assert_eq!((&ip[..], port >= 32768, f.tcp_bind(t, (SELF, port)), f.tcp_connect(c, &ip, port)), (&SELF[..], true, Err(98), None));
         assert_eq!((f.tcp_listen(s), f.tcp_listen(s), f.unix_accept(s, 0)), (Ok(Some(7)), Ok(None), Ok(None)));
         assert_eq!((f.unix_end(s, false), f.tcp_end(s, false).is_some()), (None, true));
-        assert_eq!((f.tcp_bind(t, (ip, port)), f.tcp_connect(c, &[8, 8, 8, 8], port), f.tcp_connect(c, &ip, port + 1), f.tcp_connect(c, &ip, port)), (Err(98), None, None, Some(9)));
+        assert_eq!((f.tcp_bind(t, (SELF, port)), f.tcp_connect(c, &[8, 8, 8, 8], port), f.tcp_connect(c, &ip, port + 1), f.tcp_connect(c, &ip, port)), (Err(98), None, None, Some(9)));
         let a = f.unix_accept(s, 0).unwrap().unwrap();
-        assert_eq!((f.tcp_end(a, false), f.tcp_end(c, true), f.tcp_end(a, true)), (Some((ip, port)), Some((ip, port)), f.tcp_end(c, false)));
+        assert_eq!((f.tcp_end(a, false), f.tcp_end(c, true), f.tcp_end(a, true)), (Some((ip.clone(), port)), Some((ip.clone(), port)), f.tcp_end(c, false)));
         let mut b = [0; 9];
         assert_eq!((f.write(c, b"halo", None), f.read(a, &mut b, None, &mut |_| {}), f.write(a, b"ya", None), f.read(c, &mut b, None, &mut |_| {})), (Ok(4), Ok(Some(4)), Ok(2), Ok(Some(2))));
         f.close(a).unwrap();
         assert_eq!((f.read(c, &mut b, None, &mut |_| {}), f.write(c, b"x", None)), (Ok(Some(0)), Err(EPIPE)));
         f.close(s).unwrap();
         let d = net(&mut f, 10);
-        assert_eq!((f.tcp_connect(d, &ip, port), f.tcp_bind(t, (ip, port)), f.tcp_listen(t)), (None, Ok(()), Ok(Some(8))));
-        // the address of the new kind means the same
-        let mut six = [0; 16]; six[15] = 1;
-        assert_eq!(f.tcp_connect(d, &six, port), Some(10));
+        assert_eq!((f.tcp_connect(d, &ip, port), f.tcp_bind(t, (SELF, port)), f.tcp_listen(t)), (None, Ok(()), Ok(Some(8))));
+        // the address of the new kind leads there, too, until it has a server of its own at this port
+        let six = seen(SIX);
+        assert_eq!((v4(&six), f.tcp_connect(d, &six, port)), (Some(SIX), Some(10)));
+        assert!(f.unix_accept(t, 0).unwrap().is_some());
+        let (u, all, e) = (net(&mut f, 11), net(&mut f, 12), net(&mut f, 13));
+        assert_eq!((f.tcp_bind(all, ([0; 4], port)), f.tcp_bind(u, (SIX, port)), f.tcp_listen(u), f.tcp_connect(e, &six, port)), (Err(98), Ok(()), Ok(Some(11)), Some(13)));
+        assert_eq!((f.unix_accept(t, 0), f.unix_accept(u, 0).unwrap().map(|n| f.tcp_end(n, false))), (Ok(None), Some(Some((six, port)))));
     }
     #[test]
     fn full_pipes() {
@@ -1354,11 +1585,11 @@ mod tests {
         let r = f.add(OpenFile { kind: FKind::Chan(Some(q.clone()), None), pos: 0, flags: 0, path: String::new() });
         let w = f.add(OpenFile { kind: FKind::Chan(None, Some(q)), pos: 0, flags: 1 | O_NONBLOCK, path: String::new() });
         let mut b = vec![7; 3 << 20];
-        assert_eq!((f.room(w), f.write(w, &b, None), f.room(w), f.write(w, &b[..1], None)), (true, Ok(FULL), false, Err(EAGAIN)));
+        assert_eq!((f.room(w), f.write(w, &b, None), f.room(w), f.write(w, &b[..1], None)), (true, Ok(full()), false, Err(EAGAIN)));
         f.stirred = false;
         assert_eq!((f.read(r, &mut b[..100], None, &mut |_| {}), f.stirred, f.room(w)), (Ok(Some(100)), true, true));
         assert_eq!((f.write(w, &b[..200], None), f.write(w, &b[..1], None)), (Ok(200), Err(EAGAIN)));
-        assert_eq!(f.read(r, &mut b, None, &mut |_| {}), Ok(Some(FULL + 100)));
+        assert_eq!(f.read(r, &mut b, None, &mut |_| {}), Ok(Some(full() + 100)));
         // one that waits
         f.get(w).unwrap().borrow_mut().flags = 1;
         assert_eq!((f.write(w, &b, None), f.write(w, &b, None)), (Ok(3 << 20), Err(EAGAIN)));

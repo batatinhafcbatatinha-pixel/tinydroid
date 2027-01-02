@@ -7,7 +7,7 @@ use super::*;
 use crate::gfx::paint::{Bmp, Fmt};
 
 #[derive(Default)]
-pub struct Web { pub on: bool, pics: Vec<(u32, Rc<Bmp>)>, /* a picture for which there was no bitmap yet */ late: Option<(u32, Vec<u8>)>, /* memory of the engine in KiB, and when to ask again */ pub kb: u64, ask: u64 }
+pub struct Web { pub on: bool, pics: Vec<(u32, Rc<Bmp>)>, /* pictures for which there was no bitmap yet, one of each page at most */ late: Vec<(u32, Vec<u8>)>, /* memory of the engine in KiB, and when to ask again */ pub kb: u64, ask: u64 }
 
 /// Events that Java does something with
 const WANTED: [&str; 17] = ["Fetch.requestPaused", "Page.frameNavigated", "Page.navigatedWithinDocument", "Page.frameStartedLoading", "Page.frameStoppedLoading", "Page.domContentEventFired", "Page.loadEventFired", "Page.frameRequestedNavigation", "Page.windowOpen", "Page.javascriptDialogOpening", "Page.fileChooserOpened", "Page.screencastFrame", "Runtime.bindingCalled", "Runtime.consoleAPICalled", "Inspector.targetCrashed", "Tinydroid.ready", "Tinydroid.gone"];
@@ -60,9 +60,9 @@ pub fn base64(s: &[u8]) -> Vec<u8> {
 /// Put it into its bitmap. If there is none of that size, Java hears how big it has to be ("720 1232") and makes one, and the picture waits for it.
 fn picture(vm: &mut Vm, page: u32, s: &[u8]) -> String {
     let d = base64(s);
-    vm.ext.fw.web.late = None;
+    vm.ext.fw.web.late.retain(|x| x.0 != page);
     let Some(i) = crate::gfx::image::info(&d) else { return String::new() };
-    if !place(vm, page, &d) { vm.ext.fw.web.late = Some((page, d)); return format!("{} {}", i.w, i.h); }
+    if !place(vm, page, &d) { vm.ext.fw.web.late.push((page, d)); return format!("{} {}", i.w, i.h); }
     String::new()
 }
 /// Is there a bitmap for it? Then it is in there now.
@@ -101,7 +101,8 @@ pub fn register(n: &mut Nats) {
         let p = a.u(0);
         vm.ext.fw.web.pics.retain(|x| x.0 != p);
         if a.r(1) != 0 { let h = vm.get_field(a.r(1), "mNativePtr") as i64; vm.ext.fw.web.pics.push((p, super::graphics::bmp(h).clone())); }
-        if let Some((k, d)) = vm.ext.fw.web.late.take() { if k == p { place(vm, p, &d); } }
+        let l = &mut vm.ext.fw.web.late;
+        if let Some(i) = l.iter().position(|x| x.0 == p) { let d = l.swap_remove(i).1; place(vm, p, &d); }
         Ok(0)
     });
 }

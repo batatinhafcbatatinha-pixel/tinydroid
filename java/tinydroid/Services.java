@@ -38,7 +38,11 @@ public final class Services {
     static IBinder get(String name) {
         synchronized (live) { if (live.containsKey(name)) return live.get(name); }
         // making it takes a while the first time, and may ask for others: somebody else may have been quicker
-        IBinder b = make(name);
+        // (it belongs to the app, whoever asks first)
+        int was = Realm.now();
+        if (was != 0) Realm.enter(0);
+        IBinder b;
+        try { b = make(name); } finally { if (was != 0) Realm.enter(was); }
         synchronized (live) { if (!live.containsKey(name)) live.put(name, b); return live.get(name); }
     }
 

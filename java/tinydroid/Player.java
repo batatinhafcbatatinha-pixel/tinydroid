@@ -247,7 +247,7 @@ public final class Player implements Runnable {
         n.ids.add(id); n.wait = 30; if (first) tell(ref, n);
     }
     private static void tell(Object ref, News n) {
-        new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(() -> {
+        new android.os.Handler(Boot.looper).postDelayed(() -> {
             Object pool = ((java.lang.ref.WeakReference<?>) ref).get(); if (pool == null) return;
             try {
                 java.lang.reflect.Field f = android.media.SoundPool.class.getDeclaredField("mEventHandler"); f.setAccessible(true);

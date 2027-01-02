@@ -2,7 +2,6 @@ package tinydroid;
 
 import android.graphics.Bitmap;
 import android.os.Handler;
-import android.os.Looper;
 import android.util.Log;
 import android.util.SparseArray;
 import java.io.File;
@@ -25,7 +24,7 @@ final class WebEngine {
     private static int ids, count;
     private static final SparseArray<Done> waits = new SparseArray<>();
     static final SparseArray<WebPage> pages = new SparseArray<>();
-    static final Handler main = new Handler(Looper.getMainLooper());
+    static final Handler main = new Handler(Boot.looper);
     private static File folder;
     static File folder() {
         if (folder != null) return folder;
@@ -40,7 +39,7 @@ final class WebEngine {
     /** Somebody has chosen: "auto" for pages that can be seen, "always" for hidden ones, too, "off" for none */
     private static int there;
     /** Can there be pages at all? */
-    static boolean able() { if (Setelan.web().equals("off")) return false; if (there == 0) there = tell("there") ? 1 : 2; return there == 1; }
+    static boolean able() { if (Prefs.web().equals("off")) return false; if (there == 0) there = tell("there") ? 1 : 2; return there == 1; }
     /** It did not work: say so once and do without until the next app. */
     static void never() { there = 2; }
     private static final Runnable end = WebEngine::quit;

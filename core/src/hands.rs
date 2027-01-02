@@ -234,7 +234,7 @@ pub fn sleep(f: impl FnOnce()) {
 #[cold]
 pub fn full(vm: &mut Vm, c: &mut Ctx, ns: u64) {
     let n = LIMIT.load(Relaxed) as usize;
-    if n < 2 || many() { return; }
+    if n < 2 || many() || !vm.proc().aside.is_empty() { return; }
     let t = vm.t();
     if !may(vm, t, c) { return; }
     let now = vm.host.now();
@@ -256,7 +256,7 @@ pub fn full(vm: &mut Vm, c: &mut Ctx, ns: u64) {
 /// So what it has had counts against them.
 pub fn short(vm: &mut Vm, c: &mut Ctx, begun: u64) {
     let n = LIMIT.load(Relaxed) as usize;
-    if n < 2 || many() || !when(When::Needed) { return; }
+    if n < 2 || many() || !when(When::Needed) || !vm.proc().aside.is_empty() { return; }
     let now = vm.host.now();
     let ns = now.saturating_sub(begun);
     if ns < SHORT { return; }
@@ -334,7 +334,8 @@ fn may(vm: &Vm, t: &Thread, c: &Ctx) -> bool { t.id != vm.main_tid && !c.tied &&
 pub fn send(vm: &mut Vm, c: &mut Ctx) -> bool {
     let t = vm.t();
     if !c.tied && crate::fw::gl::draws(vm, t.id) { c.tied = true; }
-    if !may(vm, t, c) { return false; }
+    // (what children of a program that take turns have in memory is there only while it is theirs)
+    if !may(vm, t, c) || !vm.proc().aside.is_empty() { return false; }
     c.hot = true;
     t.out = true;
     t.far = t.far.max(vm.hnow.saturating_sub(3_000_000));
@@ -470,6 +471,7 @@ const FIRST: u8 = u8::MAX;
 fn turn(vm: &mut Vm, t: &'static mut Thread, k: u8, until: u64) {
     t.on = k;
     vm.cur = t;
+    vm.ext.files.realm = vm.t().realm;
     let start = vm.host.now();
     vm.since = start;
     let c = vm.ctx().unwrap();

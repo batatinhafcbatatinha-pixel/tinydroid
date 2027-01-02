@@ -33,7 +33,7 @@ impl Parcel {
     }
     fn take(&mut self, n: usize) -> Option<&[u8]> { let e = self.pos.checked_add(n + 3 & !3)?; if e > self.d.len() { return None; } let s = self.pos; self.pos = e; Some(&self.d[s..s + n]) }
     /// An object that lives, by its number
-    fn put_binder(&mut self, vm: &mut Vm, r: Ref) { let g = if r == 0 { 0 } else { vm.global(r) }; if g != 0 { self.objs.push(g); } for v in [BINDER, 0, g, 0, 0, 0] { self.put(&v.to_le_bytes()); } }
+    fn put_binder(&mut self, vm: &mut Vm, r: Ref) { let r = crate::realm::plain(vm, r); let g = if r == 0 { 0 } else { vm.global(r) }; if g != 0 { self.objs.push(g); } for v in [BINDER, 0, g, 0, 0, 0] { self.put(&v.to_le_bytes()); } }
     fn binder(&mut self, vm: &Vm) -> Ref { { let Some(b) = self.take(24) else { return 0 }; let g = u32::from_le_bytes(b[8..12].try_into().unwrap()); if b[..4] == BINDER.to_le_bytes() && self.objs.contains(&g) { vm.globals[g as usize] } else { 0 } } }
     pub(super) fn i32(&mut self) -> i32 { self.take(4).map_or(0, |b| i32::from_le_bytes(b.try_into().unwrap())) }
     pub(super) fn i64(&mut self) -> i64 { self.take(8).map_or(0, |b| i64::from_le_bytes(b.try_into().unwrap())) }
@@ -72,8 +72,8 @@ fn clear(vm: &mut Vm, p: &mut Parcel) { for g in p.objs.drain(..) { vm.drop_glob
 // ---- looper ----
 pub enum Cb { Vsync(u32), Input(u32, InputEv), Call(u32, &'static str, &'static str, Vec<u32>) }
 #[derive(Clone, Copy, Debug)]
-/// `down` in ms, `time` in ns
-pub struct InputEv { pub action: i32, pub x: f32, pub y: f32, pub down: i64, pub time: i64, pub key: i32, pub meta: i32 }
+/// `time` in ns, `meta`: what is held with a key, and with a finger (`key` is 0) which one it is: 0 for that of the mouse, others for keys that stand for one (keymap.rs)
+pub struct InputEv { pub action: i32, pub x: f32, pub y: f32, pub time: i64, pub key: i32, pub meta: i32 }
 #[derive(Default)]
 pub struct Looper { pub woken: bool, pub polling: bool, pub cbs: VecDeque<Cb>, pub timers: Vec<(u64, u32)>, /* the beat it heard of last, and the work of its thread until then */ pub beat: u64, pub spent: u64, deadline: u64, /* the last picture is just done; what was let through since */ late: bool, early: u32, pub tid: u32, pub fds: Vec<Watch>, /* files that MessageQueue wants to hear about, and what of them: 1 something to read, 2 room to write */ pub heard: Vec<Heard> }
 /// A file and not its number: when nobody has it open any more nothing is heard of it, whoever gets the number next. (As epoll does it.)
@@ -85,9 +85,9 @@ impl Heard { fn here(&self, vm: &Vm) -> bool { self.of.upgrade().is_some_and(|f|
 pub struct Watch { pub fd: i32, pub ident: i32, pub call: u64, pub data: u64 }
 
 pub fn wake_looper(vm: &mut Vm, l: u32) {
-    let mut main = false;
-    for t in vm.threads.iter_mut().flatten() { if t.wait == Wait::Poll(l) { t.wait = Wait::None; t.wake_at = u64::MAX; main |= t.id == vm.main_tid; } }
-    if main { vm.called(vm.main_tid); }
+    let mut who = 0;
+    for t in vm.threads.iter_mut().flatten() { if t.wait == Wait::Poll(l) { t.wait = Wait::None; t.wake_at = u64::MAX; who = t.id; } }
+    if who != 0 { vm.called(who); }
 }
 /// One more looper, for the current thread; the first place stays empty.
 pub fn new_looper(vm: &mut Vm) -> u32 { let tid = vm.t().id; let l = &mut vm.ext.fw.loopers; if l.is_empty() { l.push(Looper::default()); } l.push(Looper { tid, ..Default::default() }); l.len() as u32 - 1 }
@@ -194,6 +194,7 @@ pub fn schedule_vsync(vm: &mut Vm, recv: u32) {
 
 /// The app ends its process. Atm knows what goes on afterwards in a new one, or whether it is about another process.
 pub fn end(vm: &mut Vm, code: i32, kill: bool) -> NRes {
+    if vm.t().realm != 0 { return Err(Trap::Exit(code)); }
     let c = vm.boot("Ltinydroid/Atm;");
     let m = vm.method(c, "ending", "(Z)Z");
     Err(Trap::call(m, &[kill as u32]).then(|_, st, r| if r.map_or(true, |x| x as u32 & 1 != 0) { Err(Trap::Exit(st[0] as i32)) } else { Ok(0) }, &[code as u32], 0))
@@ -202,8 +203,9 @@ pub fn end(vm: &mut Vm, code: i32, kill: bool) -> NRes {
 /// kill(2): programs that the app has started, and this process. Is there one of this number?
 pub fn kill(vm: &mut Vm, pid: i32, sig: i32) -> Result<bool, Trap> {
     if crate::adb::exec::kill(vm, pid, sig).is_some() { return Ok(true); }
-    if pid == 4321 && matches!(sig, 9 | 15) { end(vm, 128 + sig, true)?; }
-    Ok(pid == 4321)
+    let own = pid as u32 == vm.pid();
+    if own && matches!(sig, 9 | 15) { end(vm, 128 + sig, true)?; }
+    Ok(own || crate::realm::kill(vm, pid as u32, sig))
 }
 
 /// Number of a user or group that Android has a name for, else -1.
@@ -399,6 +401,9 @@ pub fn register(n: &mut Nats) {
             "toast" => { let (ms, t) = v.split_once(' ').unwrap_or(("2000", v)); let ms = ms.parse().unwrap_or(2000); let t = t.to_string(); super::sysui::toast(vm, &t, ms); }
             // (the host has texts of its own: around the window, on the page of --serve)
             "language" => { crate::lang::speak(v); vm.ext.fw.cmds.push(s.clone()); }
+            // the map of the keys has changed, or somebody makes it now
+            "keys" => crate::keymap::begin(vm, v == "edit"),
+            "typing" => { crate::keymap::typing(vm, v == "1"); vm.ext.fw.cmds.push(s.clone()); }
             // the windows have their new size: show them
             "seen" => { let w = &mut vm.ext.fw.screen.wait; *w = (*w).min(1); }
             _ => vm.ext.fw.cmds.push(s.clone()),
@@ -465,7 +470,8 @@ pub fn register(n: &mut Nats) {
         Ok(vm.arr_refs(c, &[n, v]) as u64)
     });
     n.n("named", |vm, a| { let (n, at) = (vm.str_get(a.r(0)), vm.str_get(a.r(1))); vm.ext.files.fs.name(&n, &at); Ok(0) });
-    n.n("setPackage", |vm, a| { vm.ext.fw.pkg = vm.str_get(a.r(0)); *vm.ext.files.watch.who.borrow_mut() = vm.ext.fw.pkg.clone(); let (p, f) = (vm.ext.fw.pkg.clone(), vm.str_get(a.r(1))); crate::robot::begin(vm, &p, &f); Ok(0) });
+    n.n("setPackage", |vm, a| { vm.ext.fw.pkg = vm.str_get(a.r(0)); *vm.ext.files.watch.who.borrow_mut() = vm.ext.fw.pkg.clone(); let (p, f) = (vm.ext.fw.pkg.clone(), vm.str_get(a.r(2))); crate::robot::begin(vm, &p, &f); crate::keymap::begin(vm, false); let (v, own) = (if a.r(1) == 0 { String::new() } else { vm.str_get(a.r(1)) }, crate::robot::own(vm)); vm.host.runs(&p, &v, own); Ok(0) });
+    n.n("thrown", |vm, a| { crate::fall::thrown(vm, a.r(0)); Ok(0) });
     n.n("robot", |vm, _| Ok(crate::robot::refused(vm).map_or(0, |s| vm.str_new(&s)) as u64));
     n.n("eager", |vm, a| { vm.ext.files.watch.eager.set(a.i(0) != 0); Ok(0) });
     n.n("trim", |vm, _| { vm.ext.fw.trim = true; vm.heap.gc_request = true; Ok(0) });
@@ -546,6 +552,13 @@ pub fn register(n: &mut Nats) {
     n.n("getDlWarning", |_, _| Ok(0));
     n.class("Landroid/os/SELinux;");
     for s in ["setFSCreateContext", "isSELinuxEnabled", "isSELinuxEnforced", "checkSELinuxAccess", "native_restorecon", "setFileContext"] { n.n(s, |_, _| Ok(1)); }
+    // this process, and files as an app has them
+    for s in ["getContext()Ljava/lang/String;", "getPidContext(I)Ljava/lang/String;"] { n.n(s, |vm, _| { let s = crate::adb::cmds::context(vm.ext.uid(), vm.ext.fw.target); Ok(vm.str_new(&s) as u64) }); }
+    n.n("getFileContext(Ljava/lang/String;)Ljava/lang/String;", |vm, a| {
+        let p = if a.r(0) == 0 { String::new() } else { vm.str_get(a.r(0)) };
+        let Ok(s) = crate::natives::io::attribute(vm, &p, "security.selinux", true) else { return Ok(0) };
+        Ok(vm.str_new(&s) as u64)
+    });
     n.class("Landroid/os/Trace;");
     for s in ["nativeGetEnabledTags", "nativeSetAppTracingAllowed", "nativeSetTracingEnabled", "nativeTraceBegin", "nativeTraceEnd", "nativeTraceCounter", "nativeAsyncTraceBegin", "nativeAsyncTraceEnd"] { n.n(s, |_, _| Ok(0)); }
     n.class("Landroid/os/Process;");
@@ -567,10 +580,11 @@ pub fn register(n: &mut Nats) {
 
     // ---- Binder ----
     n.class("Landroid/os/Binder;");
-    n.n("getCallingPid", |_, _| Ok(4321));
+    n.n("getCallingPid", |vm, _| Ok(vm.pid() as u64));
     n.n("getCallingUid", |vm, _| { let t = vm.t().id; Ok(vm.ext.fw.callers.iter().find(|x| x.0 == t).map_or(vm.ext.uid(), |x| x.1 as _) as u64) });
     n.n("isHandlingTransaction", |_, _| Ok(0));
-    n.n("getNativeBBinderHolder", |_, _| Ok(1));
+    // (not null, and where it is at home)
+    n.n("getNativeBBinderHolder", |vm, _| Ok(vm.t().realm as u64 + 1));
     n.n("getFinalizer", |_, _| Ok(0));
     n.n("getNativeFinalizer", |_, _| Ok(0));
     for s in ["clearCallingIdentity", "restoreCallingIdentity", "clearCallingWorkSource", "restoreCallingWorkSource", "setCallingWorkSourceUid", "getThreadStrictModePolicy", "setThreadStrictModePolicy", "flushPendingCommands", "blockUntilThreadAvailable", "markVintfStability", "setExtension", "getExtension"] { n.n(s, |_, _| Ok(0)); }
@@ -610,7 +624,7 @@ pub fn register(n: &mut Nats) {
     n.n("nativeReadDouble", |_, a| Ok(pc(a.j(0)).i64() as u64));
     n.n("nativeReadString16", |vm, a| Ok(pc(a.j(0)).str16(vm) as u64));
     n.n("nativeReadString8", |vm, a| { let p = pc(a.j(0)); let n = p.i32(); if n < 0 { return Ok(0); } match p.take(n as usize + 1) { Some(b) => { let s = String::from_utf8_lossy(&b[..n as usize]).into_owned(); Ok(vm.str_new(&s) as u64) } None => Ok(0) } });
-    n.n("nativeReadStrongBinder", |vm, a| Ok(pc(a.j(0)).binder(vm) as u64));
+    n.n("nativeReadStrongBinder", |vm, a| { let b = pc(a.j(0)).binder(vm); crate::realm::near(vm, b) });
     n.n("nativeReadFileDescriptor", |vm, a| { let p = pc(a.j(0)); match p.take(24) { Some(b) => { let fd = i32::from_le_bytes(b[8..12].try_into().unwrap()); let nf = vm.ext.files.get(fd).map(|f| vm.ext.files.add_fd(f)).unwrap_or(-1); Ok(new_fd(vm, nf) as u64) } None => Ok(0) } });
     n.n("nativeHasFileDescriptors", |_, a| Ok(!pc(a.j(0)).fds.is_empty() as u64));
     n.n("nativeMarshall", |vm, a| { let q = pc(a.j(0)); if !q.objs.is_empty() || !q.anys.is_empty() { return err("Ljava/lang/RuntimeException;", "Tried to marshall a Parcel that contained Binder objects."); } let b = q.d.clone(); Ok(vm.arr_bytes(&b) as u64) });
@@ -649,7 +663,7 @@ pub fn register(n: &mut Nats) {
     n.n("nativeDispose", |vm, a| { let (l, g) = vm.ext.fw.receivers[a.j(0) as usize]; if g != 0 { vm.ext.fw.loopers[l as usize].timers.retain(|t| t.1 != g); vm.drop_global(g); vm.ext.fw.receivers[a.j(0) as usize].1 = 0; } Ok(0) });
     n.n("nativeScheduleVsync", |vm, a| { schedule_vsync(vm, a.j(0) as u32); Ok(0) });
 
-    // the time between two beats as it is, whatever the app is told about the screen (Setelan.hz)
+    // the time between two beats as it is, whatever the app is told about the screen (Prefs.hz)
     n.class("Landroid/view/Choreographer;");
     n.n("getRefreshRate()F", |vm, _| Ok((super::pulse::speed(vm) as f32).to_bits() as u64));
 
@@ -660,7 +674,7 @@ pub fn register(n: &mut Nats) {
     n.n("getPss(I[J[J)J", |vm, _| Ok(vm.host.rss_kb().1));
     for (s, f) in [("getNativeHeapSize", 32u64 << 20), ("getNativeHeapAllocatedSize", 16 << 20), ("getNativeHeapFreeSize", 16 << 20)] { let _ = f; n.n(s, |_, _| Ok(16 << 20)); }
     n.n("getMemInfo", |_, _| Ok(0));
-    n.n("getBinderLocalObjectCount", |_, _| Ok(0));
+    for s in ["getBinderLocalObjectCount", "getBinderProxyObjectCount", "getBinderDeathObjectCount", "getBinderSentTransactions", "getBinderReceivedTransactions"] { n.n(s, |_, _| Ok(0)); }
 
     // setters called by ObjectAnimator without reflection
     n.class("Landroid/animation/PropertyValuesHolder;");

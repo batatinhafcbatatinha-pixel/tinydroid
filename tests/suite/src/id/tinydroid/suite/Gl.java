@@ -33,6 +33,8 @@ final class Gl {
     static FloatBuffer floats(float... v) { FloatBuffer b = ByteBuffer.allocateDirect(v.length * 4).order(ByteOrder.nativeOrder()).asFloatBuffer(); b.put(v).position(0); return b; }
     static final FloatBuffer ALL = floats(-1, -1, 1, -1, -1, 1, 1, 1);
     static void all() { glVertexAttribPointer(0, 2, GL_FLOAT, false, 0, ALL); glEnableVertexAttribArray(0); glDrawArrays(GL_TRIANGLE_STRIP, 0, 4); }
+    static void corners() { glVertexAttribPointer(0, 2, GL_FLOAT, false, 0, floats(-1, -1, 1, -1, -1, 1, 1, 1)); }
+    static java.lang.ref.WeakReference<Object> lent() { FloatBuffer b = floats(1, 2, 3, 4); glEnableVertexAttribArray(0); glVertexAttribPointer(0, 2, GL_FLOAT, false, 0, b); return new java.lang.ref.WeakReference<>(b); }
     static int texture(int target) { int[] t = new int[1]; glGenTextures(1, t, 0); glBindTexture(target, t[0]); glTexParameteri(target, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(target, GL_TEXTURE_MAG_FILTER, GL_NEAREST); return t[0]; }
 
     /** Draw what such a texture shows, the right way up, over everything. */
@@ -55,10 +57,31 @@ final class Gl {
                 // nobody has given this one a size or a filter
                 int[] n = new int[1]; glGenTextures(1, n, 0); int to = n[0]; x.apply(from, 32, 32, to); x.release(); eq(glGetError(), 0);
                 glBindTexture(GL_TEXTURE_2D, to); glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, n, 0); eq(n[0], GL_LINEAR);
-                glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, to, 0); int l = pixel(4, 9), r = pixel(27, 9); glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, to, 0); glFinish(); int l = pixel(4, 9), r = pixel(27, 9); glBindFramebuffer(GL_FRAMEBUFFER, 0);
                 if ((Integer) a[1] != 0) { near(l, (Integer) a[1], 3); near(r, (Integer) a[2], 3); } else if (l >>> 24 < 0x20 || (r >>> 8 & 255) < 0x80) throw new AssertionError("fixed: " + Integer.toHexString(l) + " " + Integer.toHexString(r));
             }
+            e.release();
+            // the numbers that a shader draws with are there until it has drawn, however often memory is collected in between
+            e = android.media.effect.EffectContext.createWithCurrentGlContext(); android.media.effect.Effect[] two = { e.getFactory().createEffect(android.media.effect.EffectFactory.EFFECT_NEGATIVE), e.getFactory().createEffect(android.media.effect.EffectFactory.EFFECT_GRAYSCALE) }; int to = texture(GL_TEXTURE_2D);
+            java.util.concurrent.atomic.AtomicBoolean end = new java.util.concurrent.atomic.AtomicBoolean(); Thread g = new Thread(() -> { while (!end.get()) Runtime.getRuntime().gc(); }); g.start(); long stop = System.nanoTime() + 1000000000L;
+            try { for (int i = 0; System.nanoTime() < stop; i++) { two[i & 1].apply(from, 32, 32, to); glBindFramebuffer(GL_FRAMEBUFFER, fbo[0]); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, to, 0); int l = pixel(4, 9), r = pixel(27, 9); glBindFramebuffer(GL_FRAMEBUFFER, 0); near(l, (Integer) all[i & 1][1], 3); near(r, (Integer) all[i & 1][2], 3); } } finally { end.set(true); g.join(); }
             e.release(); close();
+        });
+        s.test("vertices that only opengl knows of", () -> {
+            open(2); program("attribute vec2 a; void main() { gl_Position = vec4(a, 0., 1.); }", "void main() { gl_FragColor = vec4(1.); }"); glEnableVertexAttribArray(0); glClearColor(0, 0, 0, 1);
+            for (int i = 0; i < 3; i++) {
+                corners(); java.lang.ref.WeakReference<Object> next = new java.lang.ref.WeakReference<>(floats(i));
+                // what was made after them has been collected, and something else is where it was
+                for (int k = 0; next.get() != null && k < 1000; k++) { Runtime.getRuntime().gc(); Thread.sleep(1); } eq(next.get(), null); FloatBuffer[] others = new FloatBuffer[1000]; for (int k = 0; k < others.length; k++) others[k] = floats(new float[8]);
+                glClear(GL_COLOR_BUFFER_BIT); glDrawArrays(GL_TRIANGLE_STRIP, 0, 4); near(pixel(5, 5), 0xffffffff, 0);
+            }
+            // and not longer: another one comes in its place, nothing reads there any more, or what remembers it is deleted
+            for (int way = 0; way < 3; way++) {
+                int[] v = new int[1]; if (way == 2) { GLES30.glGenVertexArrays(1, v, 0); GLES30.glBindVertexArray(v[0]); }
+                java.lang.ref.WeakReference<Object> b = lent(); if (way == 0) corners(); else if (way == 1) glDisableVertexAttribArray(0); else GLES30.glDeleteVertexArrays(1, v, 0);
+                for (int k = 0; b.get() != null && k < 1000; k++) { Runtime.getRuntime().gc(); Thread.sleep(1); } eq(b.get(), null);
+            }
+            close();
         });
         s.test("egl", () -> {
             open(2);
@@ -139,6 +162,28 @@ final class Gl {
             // in the middle of a picture nothing changes: it is finished as it was begun
             t.setDefaultBufferSize(16, 16); b.clear(); glReadPixels(5, 60, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, b); eq(b.get(0) & 255, 255); eq(EGL14.eglSwapBuffers(d, z), true);
             EGL14.eglMakeCurrent(d, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT); EGL14.eglDestroySurface(d, z); w.release(); t.release();
+        });
+        s.test("a picture has the size that its window had when it was begun", () -> {
+            open(3); glClearColor(0, 0, 1, 1); glClear(GL_COLOR_BUFFER_BIT); SurfaceTexture t = new SurfaceTexture(false); Surface w = new Surface(t); int red = 0xff0000ff; int[] n = new int[4];
+            EGLSurface z = EGL14.eglCreateWindowSurface(d, f, w, new int[] { EGL14.EGL_NONE }, 0); eq(EGL14.eglMakeCurrent(d, z, z, c), true); glViewport(0, 0, 64, 64); glClearColor(1, 0, 0, 1);
+            program("attribute vec2 a; void main() { gl_Position = vec4(a, 0., 1.); }", "precision mediump float; void main() { gl_FragColor = vec4(1., 0., 0., 1.); }");
+            int x = texture(GL_TEXTURE_2D); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, null); glGenFramebuffers(1, n, 0); int o = n[0];
+            Runnable[] ways = { () -> glClear(GL_COLOR_BUFFER_BIT), () -> GLES30.glClearBufferfv(GLES30.GL_COLOR, 0, new float[] { 1, 0, 0, 1 }, 0), Gl::all };
+            for (Runnable draw : ways) {
+                t.setDefaultBufferSize(64, 32); draw.run(); eq(EGL14.eglSwapBuffers(d, z), true);
+                // what goes into a framebuffer object is not in the window yet, and the window may change while one is bound
+                glBindFramebuffer(GL_FRAMEBUFFER, o); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, x, 0); glClear(GL_COLOR_BUFFER_BIT);
+                t.setDefaultBufferSize(32, 64); near(pixel(5, 60), red, 0); glClear(GL_COLOR_BUFFER_BIT); glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                draw.run(); near(pixel(5, 60), red, 0);
+                t.setDefaultBufferSize(16, 16); near(pixel(5, 60), red, 0); eq(EGL14.eglSwapBuffers(d, z), true);
+            }
+            // the same for a window that keeps its picture, and for one that is not read from
+            eq(EGL14.eglSurfaceAttrib(d, z, EGL14.EGL_SWAP_BEHAVIOR, EGL14.EGL_BUFFER_PRESERVED), true); glClear(GL_COLOR_BUFFER_BIT); eq(EGL14.eglSwapBuffers(d, z), true);
+            t.setDefaultBufferSize(32, 64); glClear(GL_COLOR_BUFFER_BIT); near(pixel(5, 60), red, 0); eq(EGL14.eglSwapBuffers(d, z), true);
+            eq(EGL14.eglMakeCurrent(d, z, p, c), true); glClear(GL_COLOR_BUFFER_BIT); eq(EGL14.eglSwapBuffers(d, z), true);
+            t.setDefaultBufferSize(48, 80); glClear(GL_COLOR_BUFFER_BIT); near(pixel(5, 40), 0x0000ffff, 0); eq(EGL14.eglMakeCurrent(d, z, z, c), true); near(pixel(40, 75), red, 0);
+            glGetIntegerv(GL_VIEWPORT, n, 0); eq(n[2], 64); eq(n[3], 64); eq(glGetError(), 0);
+            EGL14.eglMakeCurrent(d, p, p, c); EGL14.eglDestroySurface(d, z); w.release(); t.release(); close();
         });
         s.test("opengl contexts", () -> {
             open(3);

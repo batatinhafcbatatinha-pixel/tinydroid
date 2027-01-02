@@ -22,19 +22,29 @@ Most settings are in the app Settings on the home screen of the device. They are
 
 ## Windows
 
-You need 64-bit Windows 10 (1803) or newer.
+You need 64-bit Windows 10 (1803) or newer on a real computer. Tinydroid [does not start in a virtual machine](#one-device-per-computer).
 
 Unpack the whole ZIP into a folder and start `tinydroid-v<version>.exe`. The program is not signed, so Windows may show "Windows protected your PC" the first time: choose "More info", then "Run anyway".
 
-Drag an `.apk`, `.xapk`, `.apks`, `.apkm` or a `.zip` with APKs into the window to install it. Other files go to the Download folder of the device. A button below the screen allows or blocks the network for apps.
+### A virus warning
+
+Windows Defender, and sometimes other scanners, may report the ZIP as `Trojan:Script/Wacatac.B!ml`. The `!ml` ending marks a detection from Defender's machine-learning heuristic, not a match against a known virus, and `Wacatac.B!ml` is a result it often returns for new programs that are not code-signed. Tinydroid is unsigned, and it translates and runs code through its own loader, which such a heuristic can take for a packer.
+
+A heuristic like this can be wrong, so it is worth checking rather than trusting either way. The source is public: you can read it, or [build the program yourself](building.md) from sources you control. You can also upload the download to a service such as [VirusTotal](https://www.virustotal.com) and see what the range of engines reports. Up to 0.11.1 the ZIP also had our own test app in it, which asks for nearly every permission; some scanners took it for malware. It is a download of its own now, for the self-check. Code-signing the Windows build would stop this, but it costs money and is not planned for now.
+
+Drag an `.apk`, `.xapk`, `.apks`, `.apkm`, `.apk+` or a `.zip` with APKs into the window to install it. Other files go to the Download folder of the device. A button below the screen allows or blocks the network for apps.
 
 Everything lies in the folder of the program. `image` is Android, `storage` has the apps, their data and the log `tinydroid.log`. If that folder cannot be written to, the data goes to `%LOCALAPPDATA%\Tinydroid`. To update, put the new program into the old folder and start it. To uninstall, delete the folder.
 
 ## Linux
 
-You need x86-64 and glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36). A program that you have built yourself also needs a glibc that is not older than on the computer where it was built.
+You need x86-64 and glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36), on a real computer: no virtual machine, no WSL and no container. A program that you have built yourself also needs a glibc that is not older than on the computer where it was built.
 
-There is no window on Linux. The screen is a page that only this computer can open:
+Versions after 0.11.5 have a window: run `./tinydroid`, and it opens with the home screen. Drop an APK on it to install and open it. The buttons below the picture are Back, Home, Open a file, Rotate and Full screen. Apps may use the network, unless you say `--offline`.
+
+The window speaks X11 by itself and needs no toolkit. On a desktop with Wayland it runs through Xwayland, which nearly all of them have. Sound goes through ALSA, which PipeWire and PulseAudio answer as well. The button for files and the question before an app opens your browser need `zenity` or `kdialog`. Input methods for Chinese, Japanese and Korean do not work in it yet; they do in the page.
+
+On a computer without a display, with 0.11.5 and older versions, or if you prefer it, the screen is a page that only this computer can open:
 
     ./tinydroid --serve 8080                          # the screen is at http://localhost:8080
     ./tinydroid --serve 8080 --net                    # apps may use the network
@@ -44,7 +54,7 @@ There is no window on Linux. The screen is a page that only this computer can op
 
 Files that you drop on the page go to the Download folder of the device, APKs are installed. What you copy into `storage/data/app` is installed as well. `storage` is made next to the program, or at the top of the source tree if the program was started from `target`.
 
-Apps have no network unless you say `--net`.
+With `--serve`, apps have no network unless you say `--net`.
 
 ## Browser
 
@@ -58,7 +68,7 @@ An app comes in through the window, through `adb install`, or from a store insid
 
 Of an app that consists of several APKs, only the parts for the processor, the density and the languages of the device are installed. OBB files go to `Android/obb`. An update keeps the data of an app if both versions are signed with the same key.
 
-An app sees the other installed apps only if it declares `QUERY_ALL_PACKAGES` or was made for an older version than Android 11. What other apps can do for it, opening a link or taking a shared text, works in any case.
+An app sees the other installed apps that the `<queries>` of its manifest ask for, and the one that installed it, as on a phone. It sees all of them if it declares `QUERY_ALL_PACKAGES` or was made for an older version than Android 11. What other apps can do for it, opening a link or taking a shared text, works in any case.
 
 ## Developing with adb
 
@@ -80,13 +90,15 @@ Android Studio, Gradle, Flutter and React Native find the device as soon as `adb
 | Ports | `forward` and `reverse`. As in the official emulator, an app reaches the computer as `10.0.2.2`, and a name server that runs on the computer itself as `10.0.2.3` |
 | Looking | `logcat`, `dumpsys`, `screencap`, `settings`, `wm`, `top`, and about a hundred Unix commands |
 
-`screencap` leaves windows black that forbid pictures, as on a phone.
+`screencap` leaves windows black that forbid pictures (`FLAG_SECURE`), as on a phone, and says so in `logcat`. In the window of Tinydroid and on the page of `--serve` they are there.
+
+Every app gets a new process of Tinydroid. `adb` stays connected over that, and `adb logcat` goes on with the lines of the next app, so it can be started before the app, as `flutter run` does it. So do the ports of `forward` and `reverse`. What else is open ends when the app changes: a shell somebody types into, `logcat | grep` inside the device (filter on the computer instead: `adb logcat | grep`), and connections through a forwarded port.
 
 There is no debugger (JDWP) yet: "Run" in Android Studio works, "Debug" does not.
 
 The port is open to this computer only, and it does not ask for a key. The shell is that of a phone from the shop: it has no root and sees no data of apps that are not debuggable.
 
-`tinydroid --console` opens the same shell without adb. `bantuan` lists what Tinydroid adds to it.
+`tinydroid --console` opens the same shell without adb. `help` lists what Tinydroid adds to it.
 
 ## Options
 
@@ -94,7 +106,8 @@ The port is open to this computer only, and it does not ask for a key. The shell
 |---|---|
 | `--serve PORT` | show the screen as a page at `http://localhost:PORT` |
 | `--app FILE` | install an APK for this run; can be given more than once. An archive (`.xapk` and so on) is installed for good |
-| `--net`, `--offline` | allow the network (Linux, off unless given), block it (Windows, on unless given) |
+| `--net`, `--offline` | allow the network (with `--serve` or a script, off unless given), block it (in a window, on unless given) |
+| `--no-stats` | send no [statistics](privacy.md) in this run; `--no-telemetry` is the same |
 | `--share FOLDER` | a folder of the computer that apps see as `/sdcard/Computer` |
 | `--adb [PORT]`, `--no-adb` | let `adb` connect, on port 5555 or another one; do not |
 | `--console` | a shell of the device in this terminal |
@@ -102,6 +115,7 @@ The port is open to this computer only, and it does not ask for a key. The shell
 | `--game`, `--no-game` | game mode for everything, or for nothing |
 | `--gl gpu`, `cpu`, `auto` | who draws OpenGL |
 | `--landscape` | hold the device lying, for apps that do not mind |
+| `--tv` | a television instead of a phone: 1920x1080 unless `--size` says something else, a remote control (the arrow keys, Enter and Esc) instead of fingers, and the page that an app has for televisions |
 | `--size WxH`, `--dpi N` | another screen, for example `--size 1080x1920 --dpi 480` |
 | `--locale id-ID` | another language and country than that of the computer |
 | `--565` | 16-bit colours, which takes less memory |
@@ -120,7 +134,7 @@ The port is open to this computer only, and it does not ask for a key. The shell
 
 ## Language
 
-Tinydroid speaks the language of the computer if it knows it, and otherwise English. So far it knows English and Indonesian; [another language is one text file](../CONTRIBUTING.md#translating). "Language and region" in Settings changes it at once, for Tinydroid and for the apps. The words of Android itself, such as Copy and Paste, are there in 80 languages. The log, the console and `--help` are always in English.
+Tinydroid speaks the language of the computer if it knows it, and otherwise English. So far it knows English, Indonesian and Simplified Chinese; [another language is one text file](../CONTRIBUTING.md#translating). "Language and region" in Settings changes it at once, for Tinydroid and for the apps. The words of Android itself, such as Copy and Paste, are there in 80 languages. The log, the console and `--help` are always in English.
 
 ## Frame rate
 
@@ -130,7 +144,7 @@ Set it in Settings, with the FPS button of the window, or through adb:
 
     adb shell settings put system peak_refresh_rate 120
 
-In the console, `fps 120` sets it, and `laju 5` counts for five seconds how many frames were shown and how evenly they came.
+In the console, `fps 120` sets it, and `rate 5` counts for five seconds how many frames were shown and how evenly they came.
 
 If an app is too heavy for the chosen rate, it gets an even fraction of it, for example 60 instead of 120. Games do not: each of their frames is shown as soon as it is there.
 
@@ -144,10 +158,16 @@ The device turns when an app asks for it. Rotation and full screen are remembere
 | Ctrl+R | turn the device |
 | F10 | show the frame rate |
 | Ctrl+V | paste text |
+| Ctrl+Shift+F9 | what the keys do in this game (see below) |
 | Esc, right mouse button | Back |
+| Arrows, Enter | on the home screen: go to an app and open it; hold Enter for its menu |
 | Wheel | scroll |
 
 The keyboard types into the text field that has the focus. If there is none, apps get the keys themselves, which games use (arrows, WASD, Space, Enter).
+
+**Gamepad in the browser.** Click the screen, press and release a button on a standard controller, then press Ctrl+Shift+F9. Press a button instead of a key. A○ is the bottom face button. For a stick, move the left stick or press the directional pad, let go, click "Stick" and choose its center. The stick acts as four directions, including pairs for diagonals. One controller works at a time. After leaving the window, release all buttons and center the stick before playing again.
+
+**Keys for games that are made for fingers.** Open the game and press Ctrl+Shift+F9. A layer opens above it. Press a key, then click the place that it is to touch, or drag for a swipe. "Stick" makes a stick out of W, A, S and D or four other keys, and "Another key" makes one key into another, for example J into Enter. A click on a circle deletes it. "Done" or Ctrl+Shift+F9 closes the layer, and from then on the keys work whenever this app is open. A finger stays down as long as its key does, and several keys are several fingers. While a text field has the focus every key is what it is, and Esc is always the back button. Settings → "Keys for games" lists the apps that have such keys. There you can switch them off, copy them to another app and delete them. A place is a part of the width and height of the screen, so copied keys fit an app that has its buttons at the same places and is held the same way. In a browser the keys for this are letters, digits, the arrows, Space, Enter, Tab, Backspace, Delete, Home, End, Shift and the left Ctrl. Ctrl together with another key belongs to the browser there: Ctrl+W closes the tab. One press is one touch: there is no turbo, no repeating and no recording, because that would be an auto clicker, and Tinydroid does not help bots.
 
 ## Game mode and graphics
 
@@ -180,7 +200,7 @@ A computer runs one Tinydroid at a time, whichever user starts it, from whicheve
 - On Windows a second start brings the open window to the front and hands it the APK or address that you wanted to open. If another version is open, it asks whether to close that one.
 - On Linux a second start prints that Tinydroid is already running on this computer, and ends with code 3.
 - In a browser a second tab waits until the first one is closed.
-- In a container Tinydroid starts only if it can tell that it is the only one on the computer. With Docker, `-v /dev/full:/dev/full` makes that possible: a file that all containers share says whether another one runs.
+- In a virtual machine, an emulator or a container Tinydroid does not start. Docker, WSL and Wine are among them. No program can see from in there what else runs on the computer. Tinydroid says so, with the reason in brackets, and ends with code 3. If that happens on a real computer, please [open an issue](https://github.com/zhinea/tinydroid/issues) with that line.
 
 This is part of the source code. There is no option, variable or file for it, because Tinydroid is meant for trying and developing apps, not for running many phones at once.
 
@@ -190,7 +210,7 @@ To run the tests of an app on many devices at the same time, use the official em
 
 These limits are part of the source code as well. [CONTRIBUTING.md](../CONTRIBUTING.md#what-is-not-accepted) says what that means for changes.
 
-**No Google services.** Google Play Services and the Play Store belong to Google and are not included. Nothing pretends to be them either: an app that asks hears that the package is not there, as on every phone without Google. Many apps get along with that. Those that need Google to sign in, to receive push messages, for maps or for purchases do not, or only partly. A link to the Play Store shows a page that says so and offers F-Droid or your browser.
+**No Google services.** Google Play Services and the Play Store belong to Google and are not included. Nothing pretends to be them either: an app that asks hears that the package is not there, as on every phone without Google. Many apps get along with that. Those that need Google to sign in, to receive push messages, for maps or for purchases do not, or only partly. Apps that Google Play has protected against changes (`libpairipcore.so`) do not start, and Tinydroid says so. A link to the Play Store shows a page that says so and offers F-Droid or your browser.
 
 **No automation of released apps.** A person at the window can do anything. A program can tap, type, and read the views of an app only while the app is debuggable, which is what Android Studio builds while you work on it, and what released apps are not. Our own home screen and settings are open to it as well. This holds for `adb`, for scripts, and for other apps. Pictures of the screen are not covered: `screencap` takes one of any app, as the button of your keyboard does. And what comes in through the window, or through the page of `--serve`, counts as a person; a program that moves the mouse cannot be told from one. Automating the apps of others is what bots do, and Tinydroid shall not be a tool for that. If you test your own app, use its debug build.
 
@@ -202,7 +222,7 @@ These limits are part of the source code as well. [CONTRIBUTING.md](../CONTRIBUT
 
 The log is `storage\tinydroid.log` on Windows; on Linux it is printed. It can contain names of apps and addresses of web pages, so read it before you pass it on.
 
-On Windows, `Periksa.cmd` (or `--check`) tries all parts of Tinydroid on this computer in about two minutes, with a data folder that is deleted afterwards. The result is in `storage\check.txt` and contains no personal data.
+On Windows, `Check.cmd` (or `--check`) tries all parts of Tinydroid on this computer in about two minutes, with a data folder that is deleted afterwards. It needs `tinydroid-v<version>-check.zip` from [Releases](https://github.com/zhinea/tinydroid/releases), unpacked into the folder of the program. The result is in `storage\check.txt` and contains no personal data.
 
 If an app stops by itself, try it once with `--no-jit` and once with `--no-pack`. If one of the two helps, please say so in the report.
 
@@ -228,14 +248,17 @@ The emulator ran on Linux with KVM and without a window, as a Pixel with 1.5 GB.
 
 An app that is being used takes more than one that waits: compare 25 MB from the first table with 6 MB from the second. Native code, photos and videos are what makes the difference.
 
-To measure yourself, build Tinydroid and run `python3 tests/memori.py`, or `tools/limit.sh`, which sets a hard limit that also counts the pages of files.
+To measure yourself, build Tinydroid and run `python3 tests/perf/memory.py`, or `tools/limit.sh`, which sets a hard limit that also counts the pages of files.
 
 ## Limitations
 
-- One app at a time. Nothing goes on in the background: jobs and alarms run while their app is open. So does what it notifies about: a dot beside the clock says that there is something, and pulling at the status bar shows it.
-- An app has one process. A service that its manifest puts into a second one is not started, unless it is a foreground service; that one, and one that the app binds to, run in the same process.
+- One app at a time. Nothing goes on in the background: jobs and alarms run while their app is open. So does what it notifies about: a dot beside the clock says that there is something, and pulling at the status bar shows it. A tool that drives an app from an app of its own does not work here for the same reason.
+- Games with an anti-cheat that checks what they run on are not supported.
+- An app has one process. A service that its manifest puts into a second one is not started, unless it is a foreground service; that one, and one that the app binds to, run in the same process. Only an app that wants several services of a kind at once, as Firefox does for its pages, gets something like a process for each.
+- Keyboards and wallpapers that apps bring along are not used.
+- Programs in a terminal app: Ctrl-Z does nothing, and what is left running in the background ends with the app.
 - Native code only for arm64-v8a.
-- No camera, microphone, location, sensors, Bluetooth or telephone.
+- No camera, microphone, location, sensors, Bluetooth, NFC, USB or telephone, and no app can record the screen.
 - Video: H.264 and H.265 with 8 bits. VP9, AV1 and others only if the app brings a decoder. The built-in player does not open MKV and WebM.
 - Sound: AAC, MP3, Ogg Vorbis, Opus, FLAC and WAV. HE-AAC plays without its high frequencies.
 - Without a graphics card OpenGL ES 1.1 to 3.0 is drawn by the processor. That is fine for 2D games and too slow for heavy 3D games. ASTC textures need a card.
@@ -248,4 +271,4 @@ To measure yourself, build Tinydroid and run `python3 tests/memori.py`, or `tool
 
 ## Patents
 
-Tinydroid contains decoders for H.264, H.265 and AAC. In some countries patents of others may cover these standards. The Apache License grants rights only to patents of the contributors. Whoever distributes or sells Tinydroid has to find out for themselves whether a licence is needed.
+Tinydroid contains decoders for H.264, H.265 and AAC. In some countries patents of others may cover these standards. The license grants rights only to patents of the contributors. Whoever distributes or sells Tinydroid has to find out for themselves whether a licence is needed.

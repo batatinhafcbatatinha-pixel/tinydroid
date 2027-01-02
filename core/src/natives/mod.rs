@@ -36,6 +36,7 @@ pub fn register(n: &mut Nats) {
     bn::register(n);
     expat::register(n);
     crate::adb::exec::register(n);
+    crate::realm::register(n);
     crate::register_ext(n);
 }
 

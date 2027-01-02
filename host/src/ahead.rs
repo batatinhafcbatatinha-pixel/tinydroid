@@ -122,12 +122,15 @@ pub fn said() -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+    /// Tests that open files, and those that say who may come back for one, do not run at the same time.
+    pub static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     /// Takes so many ms, and then this is the error.
     fn late(p: *const u8, w: [u32; 3]) -> Got { assert_eq!(unsafe { *p.add(1) }, b'a'); std::thread::sleep(Duration::from_millis(w[0] as u64)); Err(w[1]) }
     #[test]
     fn whoever_can_come_back_does_so_when_files_are_slow() {
+        let _alone = ALONE.lock();
         let (k, p) = (key(b"/a"), b"/a\0");
         for _ in 0..2 { assert_eq!(open(k, p, [2, 7, 0], false, late), Err(7)); }
         WHO.store(3, Relaxed);

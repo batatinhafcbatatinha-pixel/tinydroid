@@ -13,6 +13,8 @@ import static tinydroid.Sys.tr;
 /** Takes the place of init, zygote and system_server. */
 public final class Boot {
     static ActivityThread thread;
+    /** The main thread of the app. Whoever calls a service of the system may belong to another process (Realm), for which Looper.getMainLooper answers. */
+    static Looper looper;
     /** The APK that runs, and what it was asked to do. */
     static String file, intent = "";
 
@@ -24,6 +26,7 @@ public final class Boot {
         // which endings belong to which types: the table is made when somebody asks
         libcore.content.type.MimeMap.setDefaultSupplier(android.content.type.DefaultMimeMapFactory::create);
         Looper.prepareMainLooper();
+        looper = Looper.getMainLooper();
         Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
             // as on a phone, the app ends even if nobody can say why: there may be no memory left for that, or an exception cannot be printed
             try {
@@ -42,37 +45,47 @@ public final class Boot {
             try {
                 Throwable c = e;
                 for (int i = 0; i < 100 && c.getCause() != null && c.getCause() != c; i++) c = c.getCause();
+                Sys.thrown(c);
                 Probe.crashed(c.toString());
                 Sys.host("crash " + c + (c.getStackTrace().length > 0 ? " at " + c.getStackTrace()[0] : ""));
-            } catch (Throwable x) { Sys.host("crash " + e.getClass().getName()); } finally { Runtime.getRuntime().halt(10); }
+            } catch (Throwable x) { Sys.thrown(e); Sys.host("crash " + e.getClass().getName()); } finally { Runtime.getRuntime().halt(10); }
         });
-        int sp = arg.indexOf(' ');
+        // (the name of a file may have spaces)
+        int sp = arg.indexOf(" intent:");
         if (sp > 0) { intent = arg.substring(sp + 1); arg = arg.substring(0, sp); }
         file = arg.isEmpty() ? "/system/app/home.apk" : arg;
         // an archive is unpacked while the home screen is there, then the app opens
         if (Bundles.named(file)) { Bundles.wanted = file; file = "/system/app/home.apk"; intent = ""; }
         String why = Apps.arrive(file);
         if (why != null) { Sys.host("toast 6000 " + why); file = "/system/app/home.apk"; intent = ""; }
-        Setelan.start();
+        Apps.lent();
+        Prefs.start();
         String gone = open();
         if (gone != null) { Sys.host("toast 9000 " + gone); intent = ""; }
-        Setelan.begin();
+        Prefs.begin();
+        // as RuntimeInit does: the libraries behave for an app as in the version of Android that it was made for
+        dalvik.system.VMRuntime.getRuntime().setTargetSdkVersion(Pm.get().app.applicationInfo.targetSdkVersion);
         Am.get();
         Wm.get().bars();
+        attach(0);
+        Sync.begin();
+        Looper.loop();
+    }
+    /** What ActivityThread.main does. `n`: in which process, 0 for the app itself (Realm) */
+    static void attach(int n) throws Exception {
         java.lang.reflect.Constructor<ActivityThread> k = ActivityThread.class.getDeclaredConstructor();
         k.setAccessible(true);
-        thread = k.newInstance();
+        ActivityThread t = k.newInstance();
+        if (n == 0) thread = t;
         java.lang.reflect.Method m = ActivityThread.class.getDeclaredMethod("attach", boolean.class, long.class);
         m.setAccessible(true);
-        m.invoke(thread, false, 0L);
-        // what ActivityThread.main would do now: others post to the main thread through this
+        m.invoke(t, false, (long) n);
+        // others post to the main thread through this
         java.lang.reflect.Method g = ActivityThread.class.getDeclaredMethod("getHandler");
         g.setAccessible(true);
         java.lang.reflect.Field f = ActivityThread.class.getDeclaredField("sMainThreadHandler");
         f.setAccessible(true);
-        f.set(null, g.invoke(thread));
-        Sync.begin();
-        Looper.loop();
+        f.set(null, g.invoke(t));
     }
 
     /** Pages and services of other packages (ours, "android") run in the process of the app. Their Application is made here, before LoadedApk.makeApplication would do it: that also takes
@@ -100,6 +113,7 @@ public final class Boot {
 
     /** Opens the app, or the home screen if that is not possible: then it says why. */
     private static String open() throws Exception {
+        if (!new java.io.File(Bundles.base(file)).exists()) file = Apps.now(file);
         String name = file.substring(file.lastIndexOf('/') + 1), why;
         if (file.startsWith("/system/")) { Pm.get().install(file); return null; }
         if (!new java.io.File(Bundles.base(file)).exists()) { android.util.Log.e("tinydroid", "is not there any more: " + file); why = tr("{0} is no longer in the storage folder. Install the app again.", name); }
@@ -153,6 +167,8 @@ public final class Boot {
     }
     /** The device is held another way: the next one who asks gets a new one. */
     static void turned() { cfg = null; }
+    /** Was it started as a television (--tv)? Then apps see one: a remote control instead of fingers, and their own pages for it. */
+    static boolean tv() { return "1".equals(android.os.SystemProperties.get("tinydroid.tv")); }
     static Configuration config() {
         if (cfg != null) return cfg;
         int[] d = Sys.display();
@@ -167,12 +183,13 @@ public final class Boot {
         c.screenLayout = Configuration.reduceScreenLayout(Configuration.resetScreenLayout(0), Math.max(d[0], d[1]) * 160 / d[2], Math.min(d[0], d[1]) * 160 / d[2]);
         c.screenLayout = c.screenLayout & ~(Configuration.SCREENLAYOUT_LAYOUTDIR_MASK | Configuration.SCREENLAYOUT_ROUND_MASK) | Configuration.SCREENLAYOUT_LAYOUTDIR_LTR | Configuration.SCREENLAYOUT_ROUND_NO;
         c.colorMode = Configuration.COLOR_MODE_HDR_NO | Configuration.COLOR_MODE_WIDE_COLOR_GAMUT_NO;
-        c.touchscreen = Configuration.TOUCHSCREEN_FINGER;
+        c.touchscreen = tv() ? Configuration.TOUCHSCREEN_NOTOUCH : Configuration.TOUCHSCREEN_FINGER;
         c.keyboard = Configuration.KEYBOARD_NOKEYS;
         c.keyboardHidden = Configuration.KEYBOARDHIDDEN_NO;
         c.hardKeyboardHidden = Configuration.HARDKEYBOARDHIDDEN_YES;
-        c.navigation = Configuration.NAVIGATION_NONAV;
-        c.uiMode = Configuration.UI_MODE_TYPE_NORMAL | Configuration.UI_MODE_NIGHT_NO;
+        c.navigation = tv() ? Configuration.NAVIGATION_DPAD : Configuration.NAVIGATION_NONAV;
+        if (tv()) c.navigationHidden = Configuration.NAVIGATIONHIDDEN_NO;
+        c.uiMode = (tv() ? Configuration.UI_MODE_TYPE_TELEVISION : Configuration.UI_MODE_TYPE_NORMAL) | Configuration.UI_MODE_NIGHT_NO;
         c.setLocales(locales);
         c.windowConfiguration.setBounds(new Rect(0, 0, d[0], d[1]));
         c.windowConfiguration.setAppBounds(new Rect(0, 0, d[0], d[1]));

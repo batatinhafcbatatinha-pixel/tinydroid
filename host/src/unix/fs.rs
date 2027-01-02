@@ -228,13 +228,13 @@ impl HostFs {
         }
         (format!("{}{}", self.data, p), true)
     }
-    /// The folder of a cache on the disk is empty, and says that there is one: what is in it is in memory. False: there is none.
+    /// The folder of a cache on the disk says that there is one. What is in it is in memory, but for what had to move to the disk (lay). False: there is none.
     fn mount(&self, m: &str) -> bool {
         if self.seen.borrow().contains(m) { return true; }
         let (r, d) = (format!("{}{m}", self.ram), format!("{}{m}", self.data));
         let Ok(old) = names(&d) else { return false };
         if std::fs::create_dir_all(&r).is_err() { return false; }
-        if !old.is_empty() { if names(&r).map_or(true, |v| v.is_empty()) { self.adopt(&d, &r); } else { let _ = std::fs::remove_dir_all(&d); } let _ = std::fs::create_dir_all(&d); }
+        if !old.is_empty() { if names(&r).map_or(true, |v| v.is_empty()) { self.adopt(&d, &r); let _ = std::fs::create_dir_all(&d); } else { sweep(&d, &r); } }
         self.seen.borrow_mut().insert(m.into())
     }
     /// A cache that is on the disk already, because nothing was kept in memory then: all of its folders and what was written last come along, the rest goes.
@@ -381,6 +381,13 @@ fn memory(data: &str) -> Option<(String, u64)> {
         return Some((d, most));
     }
     None
+}
+/// What no link in memory leads to goes from the disk, and so do folders with nothing in them.
+fn sweep(d: &str, r: &str) {
+    for n in names(d).unwrap_or_default() {
+        let (p, q) = (format!("{d}/{n}"), format!("{r}/{n}"));
+        if std::fs::symlink_metadata(&p).map_or(false, |m| m.is_dir()) { sweep(&p, &q); let _ = std::fs::remove_dir(&p); } else if std::fs::read_link(&q).is_err() { let _ = std::fs::remove_file(&p); }
+    }
 }
 fn walk(d: &str, f: &mut dyn FnMut(String, std::fs::Metadata)) { for n in names(d).unwrap_or_default() { let p = format!("{d}/{n}"); match std::fs::symlink_metadata(&p) { Ok(m) if m.is_dir() => walk(&p, f), Ok(m) if m.is_file() => f(p, m), _ => {} } } }
 /// For ahead.rs: flags and mode
@@ -607,5 +614,33 @@ impl Fs for HostFs {
         let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
         if CString::new(self.data.as_str()).map_or(true, |p| unsafe { libc::statvfs(p.as_ptr(), &mut s) } != 0) { return (6 << 30, 16 << 30); }
         ((s.f_bavail as u64 * s.f_frsize as u64).min(64 << 30), (s.f_blocks as u64 * s.f_frsize as u64).min(128 << 30))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// What had to move from memory to the disk is there after the next start, too; what nothing leads to is not.
+    #[test]
+    fn a_cache_that_is_half_on_the_disk() {
+        let _alone = crate::ahead::tests::ALONE.lock();
+        let t = std::env::temp_dir().join(format!("tinydroid-cache-{}", std::process::id()));
+        let at = |n: &str| t.join(n).to_str().unwrap().to_string();
+        let (c, stray) = ("/data/user/0/a.b/cache", at("disk/data/user/0/a.b/cache/apk/stray"));
+        for d in [at("ram"), at("disk/data/user/0/a.b/cache")] { std::fs::create_dir_all(d).unwrap(); }
+        // (the folder that it finds for itself is not needed)
+        let start = || { let mut f = HostFs::new("/", &at("disk")); f.most = 4000; let own = std::mem::replace(&mut f.ram, at("ram")); if !own.is_empty() { let _ = std::fs::remove_dir_all(own); } f };
+        let mut f = start();
+        f.mkdir(&format!("{c}/apk")).unwrap();
+        for i in 0..9u8 { let h = f.open(&format!("{c}/apk/{i}"), O_CREAT | 1, 0o600).unwrap(); f.write(h, 0, &[i; 1000]).unwrap(); f.close(h); }
+        let moved = |t: &str| (0..9).filter(|i| std::fs::read_link(format!("{t}{c}/apk/{i}")).is_ok()).count();
+        assert!(moved(&at("ram")) > 3, "{}", moved(&at("ram")));
+        for _ in 0..2 {
+            std::fs::write(&stray, "x").unwrap();
+            let mut f = start();
+            for i in 0..9u8 { let h = f.open(&format!("{c}/apk/{i}"), 0, 0).unwrap(); let mut b = [99; 2000]; assert_eq!(f.read(h, 0, &mut b), Ok(1000)); assert!(b[..1000].iter().all(|x| *x == i)); f.close(h); }
+            assert!(!std::path::Path::new(&stray).exists());
+        }
+        std::fs::remove_dir_all(&t).unwrap();
     }
 }

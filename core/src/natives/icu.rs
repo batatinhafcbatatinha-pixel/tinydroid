@@ -40,6 +40,13 @@ pub fn register(n: &mut Nats) {
         let c = vm.boot("Landroid/icu/text/UnhandledBreakEngine;"); let m = vm.method(c, "handleChar", "(I)V");
         Err(Trap::call(m, &[e, a.u(1)]).then(|_, st, _| Ok(st[0] as u64), &[e], 1))
     });
+    // All characters of a kind (`[:digit:]`): whoever formats a number or a date for the first time asks for two such sets, and for that the Java code would go through all of Unicode
+    n.class("Landroid/icu/text/UnicodeSet;");
+    n.hook("applyIntPropertyValue(II)Landroid/icu/text/UnicodeSet;", |vm, a| {
+        if a.i(1) != 0x2000 { return Ok(0); }
+        let c = vm.boot("Landroid/icu/text/UnicodeSet;"); let m = vm.method(c, "clear", "()Landroid/icu/text/UnicodeSet;");
+        Err(Trap::call(m, &[a.r(0)]).then(|vm, st, _| { let v = crate::uchar::of_kinds(st[1]); let l = vm.arr_ints(&v); vm.set_field(st[0], "list", l as u64); vm.set_field(st[0], "len", v.len() as u64); Ok(st[0] as u64) }, &[a.r(0), a.u(2)], 1))
+    });
     // ---- charsets ----
     n.class("Lcom/android/icu/charset/NativeConverter;");
     n.n("charsetForName", |vm, a| {

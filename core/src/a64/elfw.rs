@@ -9,7 +9,9 @@ fn sysv_hash(s: &[u8]) -> u32 { let mut h = 0u32; for &c in s { h = (h << 4).wra
 
 /// `text` holds the code; symbol offsets are relative to it. Data symbols
 /// (func = false) are relative to `data`.
-pub fn build(soname: Option<&str>, needed: &[&str], syms: &[Sym], text: &[u8], data: &[u8], interp: Option<&str>) -> Vec<u8> {
+pub fn build(soname: Option<&str>, needed: &[&str], syms: &[Sym], text: &[u8], data: &[u8], interp: Option<&str>) -> Vec<u8> { ahead(soname, needed, syms, text, data, interp, None) }
+/// `adr`: the linker looks into this library before the others of its namespace (DF_1_GLOBAL). These instructions of `text` are an adr that wants to know where `data` is.
+pub fn ahead(soname: Option<&str>, needed: &[&str], syms: &[Sym], text: &[u8], data: &[u8], interp: Option<&str>, adr: Option<&[usize]>) -> Vec<u8> {
     let mut strs = vec![0u8];
     let mut add = |s: &str| -> u32 { let o = strs.len() as u32; strs.extend(s.as_bytes()); strs.push(0); o };
     let need: Vec<u32> = needed.iter().map(|n| add(n)).collect();
@@ -27,7 +29,7 @@ pub fn build(soname: Option<&str>, needed: &[&str], syms: &[Sym], text: &[u8], d
     let hash_at = (str_at + strs.len() + 7) & !7;
     let text_at = (hash_at + hash_len + 15) & !15;
     let data_va = (text_at + text.len() + 4095) & !4095;
-    let dyn_len = (need.len() + so.is_some() as usize + 6) * 16;
+    let dyn_len = (need.len() + so.is_some() as usize + adr.is_some() as usize + 6) * 16;
     let dyn_at = data_va;
     let user_at = dyn_at + dyn_len;
     o.extend([0u8; 24]);
@@ -51,11 +53,13 @@ pub fn build(soname: Option<&str>, needed: &[&str], syms: &[Sym], text: &[u8], d
     for c in chain { w32(&mut o, c); }
     align(&mut o, 16);
     o.extend(text);
+    for i in adr.unwrap_or(&[]) { let p = text_at + i * 4; let w = u32::from_le_bytes(o[p..p + 4].try_into().unwrap()) | ((user_at - p) as u32 >> 2) << 5; o[p..p + 4].copy_from_slice(&w.to_le_bytes()); }
     let rx_len = o.len();
     align(&mut o, 4096);
     assert_eq!(o.len(), data_va);
     for n in &need { w64(&mut o, 1); w64(&mut o, *n as u64); }
     if let Some(s) = so { w64(&mut o, 14); w64(&mut o, s as u64); }
+    if adr.is_some() { w64(&mut o, 0x6fff_fffb); w64(&mut o, 2); }
     for (t, v) in [(5u64, str_at as u64), (6, sym_at as u64), (10, strs.len() as u64), (11, 24), (4, hash_at as u64), (0, 0)] { w64(&mut o, t); w64(&mut o, v); }
     o.extend(data);
     let rw_len = o.len() - data_va;

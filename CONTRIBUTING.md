@@ -34,7 +34,7 @@ If two of these are in each other's way, the first one wins.
 - A change of what is written to `data/system` or to a cache changes the mark in the file as well, so that old files are ignored.
 - Remove what becomes unused.
 
-Do not copy or translate code of others unless its licence goes together with Apache 2.0, and then name it in the first line of the file and in [NOTICE](NOTICE). GPL and LGPL do not. The sources of Android are under Apache 2.0 for the most part, so you can read them and follow them. Tables from a standard are fine; say which standard.
+Do not copy or translate code of others unless its licence allows every use, also in a business, and then name it in the first line of the file and in [NOTICE](NOTICE). MIT, BSD and Apache 2.0 do, GPL and LGPL do not. The sources of Android are under Apache 2.0 for the most part, so you can read them and follow them. Tables from a standard are fine; say which standard.
 
 ## Translating
 
@@ -45,7 +45,7 @@ For another language, copy [lang/id.txt](lang/id.txt), name the copy after the l
 What you repair gets a test that fails without the repair ([how](docs/testing.md#adding-a-test)). Before you send something:
 
     cargo build --profile quick -p tinydroid
-    tests/semua.sh
+    tests/all.sh
     cargo test --profile quick -p tinydroid-core -p tinydroid
 
 If you have changed `core` or `host`, these have to compile too:
@@ -58,19 +58,26 @@ If the change can cost memory or time, measure it before and after with the scri
 
 ## Pull requests
 
+| Branch | What it is for |
+|---|---|
+| `next` | Where pull requests go. What comes in the next release is tried here, together |
+| `main` | What is released, or is about to be. It gets `next` when a release is made, and an urgent repair may go there at once |
+| `macos` | The version for macOS until it is finished. Only what is just for macOS goes there |
+
+- Begin your branch at `next`, and choose `next` as the base of the pull request. GitHub suggests `main`.
 - One subject each. Small commits, each of which builds and passes the suite.
 - The first line of a commit is one plain sentence that says what changes for somebody who uses Tinydroid: "Apps that ask for the camera hear that there is none". No prefixes, no ticket numbers.
 - In the description: what was wrong or missing, what you did, how you tested it, and numbers if there are any. Write only what you have measured or tried. "Not tried on Windows" is a good sentence.
 - Everything is in English.
 - It does not matter which tools you write with, but you have to understand what you send and to have run it.
-- What you contribute is under the [Apache License 2.0](LICENSE), like the rest.
+- What you contribute, you give under the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0). It becomes part of Tinydroid, which is passed on under [its own license](LICENSE) and sold to businesses.
 
 ## What is not accepted
 
 Tinydroid is for trying and developing apps. These limits are part of what it is, and changes that weaken them are not merged, however useful they are for a single case:
 
 1. Google's packages, a client for the Play Store, or anything that pretends to be Google Play Services, the Play Store or a Google account.
-2. A second device on the same computer, whether by an option, a variable, a file, a build profile or a cargo feature.
+2. A second device on the same computer, whether by an option, a variable, a file, a build profile or a cargo feature; and a device in a virtual machine, an emulator or a container such as Docker, because nobody can tell from in there whether it is the second one.
 3. A way for `adb`, a script or another app to tap, type or read the views in an app that is not debuggable.
 4. Root, or a shell that sees more than the shell of a phone.
 5. Switches that only tests need, in what people download. They belong behind the cargo feature `trace`.

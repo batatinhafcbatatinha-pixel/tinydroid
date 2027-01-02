@@ -56,7 +56,7 @@ final class Small {
     /** It never gets too warm here. */
     public abstract static class Heat extends IThermalService.Stub {
         /** Whoever registers has a lock in his hand, so the app hears it a moment later. */
-        public boolean registerThermalStatusListener(IThermalStatusListener l) { new Handler(Looper.getMainLooper()).post(() -> { try { l.onStatusChange(PowerManager.THERMAL_STATUS_NONE); } catch (RemoteException e) { } }); return true; }
+        public boolean registerThermalStatusListener(IThermalStatusListener l) { new Handler(Boot.looper).post(() -> { try { l.onStatusChange(PowerManager.THERMAL_STATUS_NONE); } catch (RemoteException e) { } }); return true; }
         public boolean unregisterThermalStatusListener(IThermalStatusListener l) { return true; }
         public boolean registerThermalEventListener(IThermalEventListener l) { return true; }
         public boolean registerThermalEventListenerWithType(IThermalEventListener l, int type) { return true; }
@@ -71,9 +71,9 @@ final class Small {
             throw new SecurityException("getSerial: The user " + Binder.getCallingUid() + " does not meet the requirements to access device identifiers.");
         }
     }
-    /** An ordinary device, dark or light as the app sees it. */
+    /** An ordinary device or a television, dark or light as the app sees it. */
     public abstract static class Modes extends IUiModeManager.Stub {
-        public int getCurrentModeType() { return Configuration.UI_MODE_TYPE_NORMAL; }
+        public int getCurrentModeType() { return Boot.config().uiMode & Configuration.UI_MODE_TYPE_MASK; }
         public int getNightMode() { return Boot.config().isNightModeActive() ? UiModeManager.MODE_NIGHT_YES : UiModeManager.MODE_NIGHT_NO; }
     }
     /**

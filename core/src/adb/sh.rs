@@ -13,6 +13,8 @@ pub enum Io {
     /// plain bytes to a terminal
     Tty(Rc<Pipe>),
     File(Rc<File>, Rc<Cell<u64>>, bool), Text(Rc<RefCell<Vec<u8>>>),
+    /// What whoever started the job has open: a file, a pipe
+    Open(Rc<exec::Held>),
     /// A pipe that an app has the other end of, and the log
     Queue(Rc<exec::End>), Say(i32),
     /// The keys of a terminal that an app has
@@ -23,7 +25,7 @@ impl Io {
     /// False if nobody reads it.
     pub async fn write(&self, cx: &Cx, b: &[u8]) -> bool {
         // these never wait for anybody: now and then the device gets a turn, or it stands still for as long as somebody writes
-        if matches!(self, Io::Null | Io::File(..)) { cx.lot(b.len()).await; }
+        if matches!(self, Io::Null | Io::File(..) | Io::Open(_)) { cx.lot(b.len()).await; }
         match self {
             Io::Null => true,
             Io::Pipe(p) => p.write(cx, b).await,
@@ -42,6 +44,7 @@ impl Io {
                 true
             }
             Io::File(f, at, app) => { let mut b = b; while !b.is_empty() { let p = if *app { f.size() } else { at.get() }; match f.write(p, b) { Ok(n) if n > 0 => { at.set(p + n as u64); b = &b[n..]; } _ => return false } } true }
+            Io::Open(f) => f.write(cx, b).await,
             Io::Text(t) => { t.borrow_mut().extend_from_slice(b); true }
             Io::Queue(q) => exec::put(cx, q, b).await,
             Io::Keys(_) => false,
@@ -53,10 +56,22 @@ impl Io {
         match self {
             Io::Pipe(p) => p.read(cx, n).await,
             Io::File(f, at, _) => { cx.lot(n).await; let mut v = vec![0; n]; let k = f.read(at.get(), &mut v).unwrap_or(0); at.set(at.get() + k as u64); v.truncate(k); v }
+            Io::Open(f) => { cx.lot(n).await; f.read(cx, n).await }
             Io::Text(t) => { let mut t = t.borrow_mut(); let k = n.min(t.len()); t.drain(..k).collect() }
             Io::Queue(q) => exec::take(cx, q, n).await,
             Io::Keys(t) => { let e = crate::pty::End::new(t, false); let mut b = vec![0; n]; let k = cx.until(|| e.read(&mut b).unwrap_or(Some(0))).await; b.truncate(k); b }
             _ => vec![],
+        }
+    }
+    /// Do both lead to the same place, as after 2>&1?
+    pub fn same(&self, o: &Io) -> bool {
+        match (self, o) {
+            (Io::Pipe(a), Io::Pipe(b)) | (Io::Tty(a), Io::Tty(b)) => Rc::ptr_eq(a, b),
+            (Io::File(_, a, _), Io::File(_, b, _)) => Rc::ptr_eq(a, b),
+            (Io::Text(a), Io::Text(b)) => Rc::ptr_eq(a, b),
+            (Io::Queue(a), Io::Queue(b)) => Rc::ptr_eq(a, b),
+            (Io::Open(a), Io::Open(b)) => a.same(b),
+            _ => false,
         }
     }
     pub fn tty(&self) -> bool { matches!(self, Io::Tty(_) | Io::Packet(_, _, true) | Io::Keys(_)) }
@@ -378,12 +393,12 @@ pub fn like(p: &str, s: &str) -> bool { glob(&plain(p), &s.chars().collect::<Vec
 #[derive(Clone)]
 pub struct Sh {
     pub cx: Cx, pub vars: BTreeMap<String, String>, pub exported: std::collections::BTreeSet<String>, pub cwd: String, pub status: i32, pub args: Vec<String>,
-    funcs: BTreeMap<String, Rc<Node>>, /* exit asked for */ pub over: Option<i32>, /* break or continue: how many loops, which */ pub jump: Option<(u32, bool)>, pub back: Option<i32>, deep: u32, pub flags: String, /* whom it belongs to */ pub uid: u32,
+    funcs: BTreeMap<String, Rc<Node>>, /* exit asked for */ pub over: Option<i32>, /* break or continue: how many loops, which */ pub jump: Option<(u32, bool)>, pub back: Option<i32>, /* it has read commands, and is not only there to start one program */ pub reads: bool, deep: u32, pub flags: String, /* whom it belongs to */ pub uid: u32, /* its `logcat` goes on in the process of the next app */ pub stays: bool,
 }
 type Fut<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 impl Sh {
     pub fn new(cx: Cx) -> Sh {
-        let mut s = Sh { cx, vars: BTreeMap::new(), exported: Default::default(), cwd: "/".into(), status: 0, args: vec!["sh".into()], funcs: BTreeMap::new(), over: None, jump: None, back: None, deep: 0, flags: String::new(), uid: 0 };
+        let mut s = Sh { cx, vars: BTreeMap::new(), exported: Default::default(), cwd: "/".into(), status: 0, args: vec!["sh".into()], funcs: BTreeMap::new(), over: None, jump: None, back: None, reads: false, deep: 0, flags: String::new(), uid: 0, stays: false };
         for (k, v) in [("PATH", "/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system/bin:/vendor/bin"), ("HOME", "/"), ("SHELL", "/system/bin/sh"), ("HOSTNAME", "tinydroid"), ("TMPDIR", "/data/local/tmp"), ("ANDROID_ROOT", "/system"), ("ANDROID_DATA", "/data"), ("ANDROID_STORAGE", "/storage"), ("EXTERNAL_STORAGE", "/sdcard"), ("ANDROID_ART_ROOT", "/apex/com.android.art"), ("ANDROID_BOOTLOGO", "1"), ("TERM", "dumb")] { s.vars.insert(k.into(), v.into()); s.exported.insert(k.into()); }
         let u = s.cx.uid();
         s.turn(u);
@@ -395,7 +410,7 @@ impl Sh {
     pub fn path(&self, p: &str) -> String { crate::vfs::norm(&if p.starts_with('/') { p.to_string() } else { format!("{}/{p}", self.cwd) }) }
     fn var(&self, n: &str) -> Option<String> {
         Some(match n {
-            "?" => self.status.to_string(), "$" => "4000".into(), "#" => (self.args.len() - 1).to_string(), "@" | "*" => self.args[1..].join(" "), "!" => String::new(), "-" => self.flags.clone(), "PWD" => self.cwd.clone(),
+            "?" => self.status.to_string(), "$" => match self.cx.0.pid.get().0 { 0 => 4000, n => n }.to_string(), "#" => (self.args.len() - 1).to_string(), "@" | "*" => self.args[1..].join(" "), "!" => String::new(), "-" => self.flags.clone(), "PWD" => self.cwd.clone(),
             "RANDOM" => { let mut b = [0u8; 2]; self.cx.vm().host.random(&mut b); (u16::from_le_bytes(b) >> 1).to_string() }
             n => if let Ok(i) = n.parse::<usize>() { return self.args.get(i).cloned() } else { return self.vars.get(n).cloned() },
         })
@@ -506,7 +521,7 @@ impl Sh {
     }
     async fn redirect(&mut self, r: &[(u32, To)], fd: &mut Fds) -> Result<(), String> {
         for (n, t) in r {
-            let open = |sh: &Sh, p: &str, fl: i32| -> Result<Io, String> { if p == "/dev/null" { return Ok(Io::Null); } let f = sh.path(p); File::open(&sh.cx, &f, fl, 0o666).map(|f| Io::File(Rc::new(f), Default::default(), fl & crate::vfs::O_APPEND != 0)).map_err(|e| format!("can't {} {p}: {}", if fl == 0 { "open" } else { "create" }, strerror(e))) };
+            let open = |sh: &Sh, p: &str, fl: i32| -> Result<Io, String> { match p { "/dev/null" => return Ok(Io::Null), "/dev/stdin" => return Ok(fd.i.clone()), "/dev/stdout" => return Ok(fd.o.clone()), "/dev/stderr" => return Ok(fd.e.clone()), _ => {} } let f = sh.path(p); File::open(&sh.cx, &f, fl, 0o666).map(|f| Io::File(Rc::new(f), Default::default(), fl & crate::vfs::O_APPEND != 0)).map_err(|e| format!("can't {} {p}: {}", if fl == 0 { "open" } else { "create" }, strerror(e))) };
             let io = match t {
                 To::Read(w) => { let p = self.text(w, fd).await?; open(self, &p, 0)? }
                 To::Write(w) | To::Both(w) => { let p = self.text(w, fd).await?; open(self, &p, 0o1101)? }
@@ -615,6 +630,7 @@ impl Sh {
     /// Run a text; the result is the exit code.
     pub fn eval<'a>(&'a mut self, s: &'a str, fd: Fds) -> Fut<'a, i32> {
         Box::pin(async move {
+            self.reads = true;
             match Parser::parse(s) {
                 Ok(n) => self.run(&n, fd).await,
                 Err(e) => { let m = match e { Bad::More => "syntax error: unexpected EOF".into(), Bad::At(m) => m }; fd.e.write(&self.cx, format!("/system/bin/sh: {m}\n").as_bytes()).await; self.over = Some(1); 1 }
@@ -677,6 +693,14 @@ pub fn math(sh: &mut Sh, s: &str) -> Result<i64, String> {
 pub fn num(t: &str) -> Option<i64> { let (n, t) = t.strip_prefix('-').map_or((false, t), |t| (true, t)); let v = if let Some(h) = t.strip_prefix("0x").or(t.strip_prefix("0X")) { i64::from_str_radix(h, 16).ok()? } else if t.len() > 1 && t.starts_with('0') { i64::from_str_radix(t, 8).ok()? } else { t.parse().ok()? }; Some(if n { -v } else { v }) }
 
 // ---- a session ----
+/// Is `logcat` the last thing that this does, straight to whoever has asked? Then the next process can go on with it, and nothing is left out.
+fn stays(cmd: &str) -> bool {
+    if cmd.matches("logcat").count() != 1 { return false; }
+    let last = match Parser::parse(cmd) { Ok(Node::Seq(mut v)) => v.pop(), n => n.ok() };
+    let Some(Node::Cmd(_, w, r)) = last else { return false };
+    let is = |i: usize, t: &str| matches!(w.get(i).map(|w| &w[..]), Some([Part::Lit(s)]) if s == t);
+    (is(0, "logcat") || is(0, "exec") && is(1, "logcat")) && r.iter().all(|r| r.0 == 2)
+}
 /// Run what adb asks for. With the second version of the protocol, input comes in packets and the exit code goes back.
 pub async fn session(cx: Cx, o: &[String], cmd: &str, rx: Rc<Pipe>, tx: Rc<Pipe>) {
     let has = |k: &str| o.iter().any(|x| x == k);
@@ -702,7 +726,7 @@ pub async fn session(cx: Cx, o: &[String], cmd: &str, rx: Rc<Pipe>, tx: Rc<Pipe>
         std::future::pending().await
     });
     let mut run: Pin<Box<dyn Future<Output = i32> + '_>> = Box::pin(async {
-        if !tty { if cmd.is_empty() { return program(&mut sh, fd).await; } let r = sh.eval(cmd, fd).await; return sh.over.unwrap_or(r); }
+        if !tty { if cmd.is_empty() { return program(&mut sh, fd).await; } sh.stays = stays(cmd); let r = sh.eval(cmd, fd).await; return sh.over.unwrap_or(r); }
         let mut app = None;
         match nested(&sh, cmd, &fd).await { Some(Ok(n)) => (sh, app) = n, Some(Err(c)) => return c, None if cmd.is_empty() => {} None => return watch(&mut sh, cmd, &inp, &fd, &mut vec![]).await }
         let (cx, mut ahead) = (sh.cx.clone(), vec![]);
@@ -715,10 +739,11 @@ pub async fn session(cx: Cx, o: &[String], cmd: &str, rx: Rc<Pipe>, tx: Rc<Pipe>
 }
 /// A program at a terminal that an app has (/dev/ptmx). The shell without anything to do is for a person; all others are run as if somebody had typed them.
 pub async fn terminal(sh: &mut Sh, a: Vec<String>, t: &Rc<crate::pty::Pty>, fd: Fds) -> i32 {
+    let script = a.iter().skip(1).any(|x| !x.starts_with('-') || x.contains('c'));
+    // (a shell that the app has brought along is a program like any other)
+    if !a[0].ends_with("/sh") || script || sh.path(&a[0]).starts_with("/data/") { *sh.cx.0.tty.borrow_mut() = Some(t.clone()); return cmds::run(sh, a, Fds { i: Io::Keys(t.clone()), ..fd }).await; }
     let [rows, cols, ..] = t.size.get();
     if cols > 0 { sh.set("COLUMNS", &cols.to_string()); sh.set("LINES", &rows.to_string()); }
-    let script = a.iter().skip(1).any(|x| !x.starts_with('-') || x.contains('c'));
-    if !a[0].ends_with("/sh") || script { return cmds::run(sh, a, Fds { i: Io::Keys(t.clone()), ..fd }).await; }
     t.shell.set(true);
     let r = interactive(sh, t.inp.clone(), fd, &mut vec![]).await;
     t.shell.set(false);
@@ -875,6 +900,12 @@ async fn edit(sh: &Sh, prompt: &str, inp: &Pipe, o: &Io, hist: &mut Vec<String>,
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Which commands can go on in the process of the next app
+    #[test]
+    fn what_stays() {
+        for s in ["logcat", "logcat -v time -T '12-29 15:09:46.000'", "export ANDROID_LOG_TAGS=\"\"; exec logcat -v raw '-s' 'a:V'", "logcat 2>&1", "logcat 2>/dev/null"] { assert!(stays(s), "{s}"); }
+        for s in ["", "logcat | grep a", "logcat > /sdcard/a", "logcat -m 1; echo b", "(logcat)", "x=$(logcat -m 1)", "logcat -m 1; logcat", "echo logcat", "logcat &", "sleep 1 && logcat", "logcat '"] { assert!(!stays(s), "{s}"); }
+    }
     #[test]
     fn language() {
         for s in ["echo a b", "a=1; if [ $a = 1 ]; then echo x; elif true; then y; else z; fi", "for i in 1 2 3; do echo $i; done | sort", "while read l; do echo \"$l\"; done < /x", "case $x in a|b) echo 1;; *) echo 2;; esac", "f() { echo $1; }; f 2>&1 >/dev/null", "( cd /; ls ) && echo ${a:-b} $((1 + 2)) `id`", "cat <<E\nhello $x\nE\necho 2", "! true", "export A=\"x y\"; exec logcat -v 'a b'"] { assert!(Parser::parse(s).is_ok(), "{s}: {:?}", Parser::parse(s).err()); }

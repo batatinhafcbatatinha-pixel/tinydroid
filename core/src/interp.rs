@@ -85,9 +85,10 @@ pub fn call_native(vm: &mut Vm, m: MethodId, a: A) -> NRes {
 /// ends with that; here it gets an error, and who does not catch that ends, too. The device goes on. What the method had in its hands is lost.
 #[cold]
 fn fallen(vm: &mut Vm, m: MethodId) -> Trap {
-    let why = crate::a64::trap::said();
+    let (why, at) = crate::a64::trap::said();
     let s = if why.is_empty() { format!("{} fell at 0x{:x}", vm.mpretty(m), crate::a64::trap::address()) } else { format!("{}: {why}", vm.mpretty(m)) };
     vm.log(6, "native", &s);
+    crate::fall::told(vm, &s, if why.is_empty() { "SIGSEGV" } else { "panic" }, at);
     Trap::New("Ljava/lang/InternalError;", s)
 }
 
@@ -282,6 +283,7 @@ fn on_trap2(vm: &mut Vm, t: &mut Thread, x: Trap, inherit: u32) {
         Trap::Init(c, m) => push_clinit(vm, t, c, m),
         Trap::Block(w) => t.wait = w,
         Trap::Yield => { t.wait = Wait::Sleep; t.wake_at = 0; }
+        Trap::Exit(_) if t.realm != 0 => { t.wait = Wait::Never; crate::realm::end(vm, t.realm) }
         Trap::Exit(c) => vm.exit_code = Some(c),
     }
 }
@@ -336,6 +338,7 @@ pub fn unwind(vm: &mut Vm, t: &mut Thread, mut e: Ref) {
                         push_call(vm, t, m, &[p, e], FK_BASE);
                         return;
                     }
+                    crate::fall::thrown(vm, e);
                     vm.ext.fw.cmds.push(format!("crash {}", s.lines().next().unwrap_or("")));
                     vm.exit_code = Some(255);
                 }

@@ -74,6 +74,11 @@ public class Main extends Activity {
                 }
                 break;
             }
+            // a page where nothing moves, and that shows a finger as long as it is there
+            case "still": runOnUiThread(() -> {
+                View v = new View(this); v.setBackgroundColor(Color.WHITE); setContentView(v); say("still");
+                v.setOnTouchListener((w, e) -> { w.setBackgroundColor(e.getAction() == MotionEvent.ACTION_DOWN ? Color.BLUE : Color.WHITE); return true; });
+            }); break;
             case "ask": runOnUiThread(() -> requestPermissions(new String[] { "android.permission.READ_CONTACTS" }, 1)); break;
             case "bring": {
                 android.content.pm.PackageInstaller p = getPackageManager().getPackageInstaller();

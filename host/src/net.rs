@@ -1,15 +1,14 @@
 //! Sockets of the machine we run on. Nothing here ever blocks: a call that
 //! cannot finish answers EAGAIN or EINPROGRESS and the green thread tries again.
 use crate::os::sock::{self, Sock};
-use tinydroid_core::vfs::{v4, WLAN};
+use tinydroid_core::vfs::{here, seen, v4, At, SELF, SIX, WLAN};
 use std::collections::{HashMap, VecDeque};
 
 const EAGAIN: i32 = 11;
 const EINPROGRESS: i32 = 115;
 #[derive(PartialEq, Clone, Copy, Debug)]
 enum St { New, Connecting, Asking(usize), Open, Dead(i32) }
-struct S { fd: Sock, udp: bool, st: St, to: (Vec<u8>, u16), req: Vec<u8>, ans: Vec<u8>, /* datagrams: its address within the device, may others have it too, and what came from there */ at: Option<At>, share: bool, mail: VecDeque<(At, Vec<u8>)>, /* and the socket of the computer is connected, too */ out: bool }
-type At = ([u8; 4], u16);
+struct S { fd: Sock, udp: bool, st: St, to: At, req: Vec<u8>, ans: Vec<u8>, /* datagrams: its address within the device, may others have it too, and what came from there */ at: Option<At>, share: bool, mail: VecDeque<(At, Vec<u8>)>, /* and the socket of the computer is connected, too */ out: bool }
 /// Datagrams that nobody fetches are lost, as with a kernel that has no room for more
 const ROOM: usize = 212_992;
 /// The computer, as it is called in the emulator of Android Studio: apps under development have this address of their server in their settings. 127.0.0.1 is the
@@ -20,8 +19,8 @@ const NAMES: [u8; 4] = [10, 0, 2, 3];
 /// Where that is on the network of the computer, and how somebody is called who comes from there. `asks`: that name server
 fn outside(ip: [u8; 4], asks: Option<[u8; 4]>) -> [u8; 4] { match ip { COMPUTER => [127, 0, 0, 1], NAMES => asks.unwrap_or(ip), _ => ip } }
 fn inside(from: At, asks: Option<[u8; 4]>) -> [u8; 4] { if from.0[0] != 127 { from.0 } else if from.1 == 53 && asks == Some(from.0) { NAMES } else { COMPUTER } }
-/// Is that an address of the device itself?
-fn here(ip: [u8; 4]) -> bool { ip[0] == 127 || ip == [0; 4] || ip == WLAN }
+/// The address in the name under which name servers have the name of an address: 4.3.2.1.in-addr.arpa
+pub fn back(h: &str) -> Option<[u8; 4]> { let mut a = h.strip_suffix(".in-addr.arpa")?.parse::<std::net::Ipv4Addr>().ok()?.octets(); a.reverse(); Some(a) }
 type Answers = std::sync::Arc<std::sync::Mutex<HashMap<String, Option<Vec<Vec<u8>>>>>>;
 /// With a proxy, names stay names: each one gets an address of its own from
 /// 198.18.0.0/15, and the proxy is asked for the name behind it.
@@ -33,8 +32,13 @@ impl Net {
         Net { on, proxy, ..Default::default() }
     }
     pub fn resolve(&mut self, h: &str) -> Result<Vec<Vec<u8>>, i32> {
-        if h == "localhost" { return Ok(vec![vec![127, 0, 0, 1]]); }
+        if h == "localhost" { return Ok(vec![SELF.into()]); }
         if !self.on { return Err(2); }
+        if let Some([a, b, c, d]) = back(h) {
+            if self.proxy.is_some() { return self.names.get(((c as usize) << 8 | d as usize).wrapping_sub(1)).filter(|_| (a, b) == (198, 18)).map(|n| vec![n.clone().into_bytes()]).ok_or(2); }
+            // (nobody outside knows this network)
+            if [a, b, c] == WLAN[..3] { return Err(2); }
+        }
         self.busy();
         if self.proxy.is_some() { let i = self.names.iter().position(|n| n == h).unwrap_or_else(|| { self.names.push(h.into()); self.names.len() - 1 }) + 1; return Ok(vec![vec![198, 18, (i >> 8) as u8, i as u8]]); }
         sock::answers();
@@ -59,7 +63,7 @@ impl Net {
     pub fn socket(&mut self, ty: i32) -> Result<i32, i32> {
         let udp = ty & 15 == 2;
         let fd = sock::open(udp)?;
-        let s = S { fd, udp, st: St::New, to: (vec![0; 4], 0), req: vec![], ans: vec![], at: None, share: false, mail: VecDeque::new(), out: false };
+        let s = S { fd, udp, st: St::New, to: ([0; 4], 0), req: vec![], ans: vec![], at: None, share: false, mail: VecDeque::new(), out: false };
         let i = self.s.iter().position(|x| x.is_none()).unwrap_or_else(|| { self.s.push(None); self.s.len() - 1 });
         self.s[i] = Some(s);
         Ok(i as i32)
@@ -73,9 +77,9 @@ impl Net {
         if ip.is_empty() { let s = self.s(h)?; if s.udp { s.st = St::New; s.req.clear(); s.part(); } return Ok(()); }
         let ip = v4(ip).ok_or(101)?;
         // somebody in the device
-        if let Some(to) = self.near(h, Some((&ip, port))) { self.known(h)?; let s = self.s(h)?; s.part(); (s.to, s.st) = ((to.0.to_vec(), to.1), St::Open); return Ok(()); }
+        if let Some(to) = self.near(h, Some((&ip, port))) { self.known(h)?; let s = self.s(h)?; s.part(); (s.to, s.st) = (to, St::Open); return Ok(()); }
         // nobody in the device: a datagram goes nowhere, and a connection is refused. (The socket has an address from then on)
-        if here(ip) { if !self.s(h)?.udp { return Err(111); } self.known(h)?; let s = self.s(h)?; s.part(); (s.to, s.st) = ((ip.to_vec(), port), St::Open); return Ok(()); }
+        if here(ip) { if !self.s(h)?.udp { return Err(111); } self.known(h)?; let s = self.s(h)?; s.part(); (s.to, s.st) = ((ip, port), St::Open); return Ok(()); }
         // without the internet it is as on a phone in the airplane: there are sockets, and nothing can be reached
         if !self.on { return Err(101); }
         let name = if ip[..2] == [198, 18] { self.names.get(((ip[2] as usize) << 8 | ip[3] as usize).wrapping_sub(1)).cloned() } else { None };
@@ -87,7 +91,7 @@ impl Net {
         // a socket for datagrams may choose another one at any time
         if s.udp { s.st = St::New; }
         if s.st == St::New {
-            s.to = (ip.to_vec(), port);
+            s.to = (ip, port);
             let ip = there;
             let a = match (&proxy, &name) {
                 (Some(_), None) if s.udp => return Err(101),
@@ -110,7 +114,7 @@ impl Net {
         let on = self.on;
         let s = self.s(h)?;
         let udp = s.udp;
-        let at = match to { Some((ip, p)) if s.udp => Some((v4(ip).ok_or(101)?, p)), None if s.udp && s.st == St::Open => v4(&s.to.0).map(|ip| (ip, s.to.1)), _ => None };
+        let at = match to { Some((ip, p)) if s.udp => Some((v4(ip).ok_or(101)?, p)), None if s.udp && s.st == St::Open => Some(s.to), _ => None };
         if at.is_some_and(|a| here(a.0)) { return Ok(b.len()); }
         if !on { return Err(101); }
         self.busy();
@@ -124,7 +128,7 @@ impl Net {
     pub fn recv(&mut self, h: i32, b: &mut [u8], peek: bool) -> Result<(usize, Option<(Vec<u8>, u16)>), i32> {
         let asks = self.asks;
         let s = self.s(h)?;
-        if let Some((from, d)) = if peek { s.mail.front().cloned() } else { s.mail.pop_front() } { let n = d.len().min(b.len()); b[..n].copy_from_slice(&d[..n]); return Ok((n, Some((from.0.to_vec(), from.1)))); }
+        if let Some((from, d)) = if peek { s.mail.front().cloned() } else { s.mail.pop_front() } { let n = d.len().min(b.len()); b[..n].copy_from_slice(&d[..n]); return Ok((n, Some((seen(from.0), from.1)))); }
         s.go();
         if !s.udp { match s.st { St::Open => {} St::Dead(e) => return Err(e), St::New => return Err(107), _ => return Err(EAGAIN) } }
         let (n, a) = sock::recv(s.fd, b, peek)?;
@@ -144,8 +148,8 @@ impl Net {
     pub fn udp(&mut self, h: i32) -> bool { self.s(h).map_or(false, |s| s.udp) }
     pub fn name(&mut self, h: i32, peer: bool) -> Option<(Vec<u8>, u16)> {
         let s = self.s(h).ok()?;
-        if peer { return if s.st == St::Open { Some(s.to.clone()) } else { None }; }
-        if let Some(a) = s.at { let ip = if s.st == St::Open && a.0 == [0; 4] { if s.to.0[0] == 127 { [127, 0, 0, 1] } else { WLAN } } else { a.0 }; return Some((ip.to_vec(), a.1)); }
+        if peer { return if s.st == St::Open { Some((seen(s.to.0), s.to.1)) } else { None }; }
+        if let Some(a) = s.at { let ip = if s.st == St::Open && a.0 == [0; 4] { match s.to.0 { SIX => SIX, [127, ..] => SELF, _ => WLAN } } else { a.0 }; return Some((seen(ip), a.1)); }
         let a = sock::name(s.fd);
         // on its way to the computer it is the device
         Some((if a.0[0] == 127 { WLAN } else { a.0 }.to_vec(), a.1))
@@ -171,10 +175,11 @@ impl Net {
     fn near(&mut self, h: i32, to: Option<(&[u8], u16)>) -> Option<At> {
         let s = self.s(h).ok()?;
         if !s.udp { return None; }
-        let to = match to { Some((ip, p)) => (v4(ip)?, p), None if s.st == St::Open => (v4(&s.to.0)?, s.to.1), None => return None };
+        let to = match to { Some((ip, p)) => (v4(ip)?, p), None if s.st == St::Open => s.to, None => return None };
         if !here(to.0) { return None; }
-        let to = if to.0 == [0; 4] { ([127, 0, 0, 1], to.1) } else { to };
-        self.box_of(to).map(|_| to)
+        // (not every app asks for the one of the two addresses that its server has)
+        let all = match to.0 { [0, 0, 0, 0] | SELF => [SELF, SIX], SIX => [SIX, SELF], ip => [ip; 2] };
+        all.map(|ip| (ip, to.1)).into_iter().find(|to| self.box_of(*to).is_some())
     }
     fn box_of(&self, to: At) -> Option<usize> { self.s.iter().rposition(|s| s.as_ref().is_some_and(|s| s.at.is_some_and(|a| a.1 == to.1 && (a.0 == to.0 || a.0 == [0; 4])))) }
     fn post(&mut self, h: i32, b: &[u8], to: At) -> Result<usize, i32> {
@@ -183,7 +188,7 @@ impl Net {
         let from = (if from.0 == [0; 4] { to.0 } else { from.0 }, from.1);
         let Some(s) = self.box_of(to).and_then(|i| self.s[i].as_mut()) else { return Ok(b.len()) };
         // who is connected hears only the other side
-        let hears = s.st != St::Open || v4(&s.to.0) == Some(from.0) && s.to.1 == from.1;
+        let hears = s.st != St::Open || s.to == from;
         if hears && s.mail.iter().map(|m| m.1.len() + 256).sum::<usize>() + b.len() <= ROOM { s.mail.push_back((from, b.to_vec())); self.rang = true; }
         Ok(b.len())
     }
@@ -221,6 +226,12 @@ mod tests {
         assert_eq!((outside(COMPUTER, own), outside(NAMES, own), outside(NAMES, None), outside([9, 9, 9, 9], own)), ([127, 0, 0, 1], [127, 0, 0, 53], NAMES, [9, 9, 9, 9]));
         // the name server, something else on the computer, and somebody else's name server
         assert_eq!((inside(([127, 0, 0, 53], 53), own), inside(([127, 0, 0, 53], 99), own), inside(([9, 9, 9, 9], 53), own)), (NAMES, COMPUTER, [9, 9, 9, 9]));
+        // the name of an address: nobody outside knows those in here, and with a proxy names have addresses that only we know
+        assert_eq!((back("4.3.2.1.in-addr.arpa"), back("example.org"), Net::new(true, None).resolve("16.2.0.10.in-addr.arpa")), (Some([1, 2, 3, 4]), None, Err(2)));
+        let mut n = Net::new(true, Some("127.0.0.1:9".into()));
+        let ip = n.resolve("example.org").unwrap()[0].clone();
+        assert_eq!(n.resolve(&format!("{}.{}.{}.{}.in-addr.arpa", ip[3], ip[2], ip[1], ip[0])), Ok(vec![b"example.org".to_vec()]));
+        for n in sock::resolve("1.0.0.127.in-addr.arpa") { assert!(!n.is_empty() && !n.contains(&0)); }
         // offline there is none
         assert_eq!(Net::new(false, None).servers(), "");
         for a in Net::new(true, None).servers().split(',').filter(|a| !a.is_empty()) { assert!(!a.starts_with("127.") && a.parse::<std::net::Ipv4Addr>().is_ok(), "{a}"); }

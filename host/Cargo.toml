@@ -1,12 +1,14 @@
 [package]
 name = "tinydroid"
-version = "0.11.3"
+version = "0.11.5"
 edition = "2021"
-license = "Apache-2.0"
+license = "PolyForm-Noncommercial-1.0.0"
 
 [features]
 default = ["trace"]
-trace = ["tinydroid-core/trace"]
+trace = ["tinydroid-core/trace", "github"]
+# a device starts on the virtual computers of GitHub, too, where the tests run (src/real.rs). No package is built with it
+github = []
 lazy = ["tinydroid-core/lazy"]
 
 [dependencies]

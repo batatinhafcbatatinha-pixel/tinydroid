@@ -62,6 +62,9 @@ pub fn direct() -> bool { env().3 || ALONE.load(Relaxed) && unsafe { CARD.as_ref
 /// The graphics card that draws, if one does
 #[allow(static_mut_refs)]
 pub fn who() -> Option<String> { unsafe { CARD.as_ref().map(|c| c.name.clone()) } }
+/// The same without its maker and its driver
+#[allow(static_mut_refs)]
+pub fn model() -> Option<&'static str> { unsafe { CARD.as_ref().map(|c| &c.name[..c.short]) } }
 /// How many pictures there were since the last time, and how often the card did not keep up with them. Mostly not: it has too much to do, and fewer pixels would help
 #[allow(static_mut_refs)]
 pub fn behind() -> (u32, u32) { unsafe { CARD.as_mut().map_or((0, 0), |c| (std::mem::take(&mut c.lag.seen), std::mem::take(&mut c.lag.late))) } }
@@ -92,7 +95,7 @@ own! {
 /// One function of the application's: where the driver has it, which of its arguments are floats, and what we do instead
 #[derive(Clone, Copy)]
 struct Entry { at: usize, fl: u16, own: Option<api::Fun> }
-struct Card { drv: Box<dyn Driver>, cur: u64, /* the function that runs */ k: usize, f: Vec<Entry>, o: Own, es: bool, ver: (i32, i32), name: String, exts: String, packed: Vec<i32>, bgra: bool, astc: bool, lag: Lag }
+struct Card { drv: Box<dyn Driver>, cur: u64, /* the function that runs */ k: usize, f: Vec<Entry>, o: Own, es: bool, ver: (i32, i32), name: String, /* so much of it is the card alone */ short: usize, exts: String, packed: Vec<i32>, bgra: bool, astc: bool, lag: Lag }
 /// Does the card keep up? When a picture comes it is asked whether it is done with the one before the last (the last one may still be on its way through the driver although nobody is
 /// too slow): the fences of both, the context that they belong to, whether showing the last one took long, how often it was asked, and how often it was not done; both
 /// once more for the log
@@ -143,18 +146,18 @@ impl Card {
         let mut f = vec![];
         let mut k = 0;
         while let Some((n, ours)) = api::fun(k) {
-            let own = [OWN, KINDS, DRAWS_, OBJECTS].into_iter().flatten().find(|x| x.0 == n).map(|x| x.1);
+            let own = [OWN, KINDS, DRAWS_, FILLS, OBJECTS].into_iter().flatten().find(|x| x.0 == n).map(|x| x.1);
             // what only OpenGL ES 1 has, and notes for tools: answered here
             let own = if k >= api::API.len() || n.contains("Debug") || n.contains("Label") || n.contains("Marker") { Some(ours) } else { own };
             f.push(Entry { at: if own.is_some() && k >= api::API.len() { 0 } else { find(n) }, fl: floats(n), own });
             k += 1;
         }
-        let mut c = Card { drv, cur: h, k: 0, f, o, es, ver: (0, 0), name: String::new(), exts: String::new(), packed: vec![], bgra: true, astc: true, lag: Lag::default() };
+        let mut c = Card { drv, cur: h, k: 0, f, o, es, ver: (0, 0), name: String::new(), short: 0, exts: String::new(), packed: vec![], bgra: true, astc: true, lag: Lag::default() };
         let s = |p: *const c_char| if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() };
         let (vendor, renderer, version) = (s(c.glGetString(0x1f00)), s(c.glGetString(0x1f01)), s(c.glGetString(0x1f02)));
         let v = |c: &Card, e: u32| { let mut v = 0; c.glGetIntegerv(e, &mut v); v };
         let (ver, n) = ((v(&c, 0x821b), v(&c, 0x821c)), v(&c, 0x821d));
-        c.name = format!("{renderer} ({vendor}), {version}");
+        (c.name, c.short) = (format!("{renderer} ({vendor}), {version}"), renderer.len());
         if ver.0 < 3 || !es && ver < (4, 3) { return Err(format!("{} is too old", c.name)); }
         let have: Vec<String> = (0..n.clamp(0, 4096) as u32).map(|k| s(c.glGetStringi(0x1f03, k))).collect();
         let n = v(&c, 0x86a2).clamp(0, 1024) as usize;
@@ -253,7 +256,7 @@ pub fn join(c: &mut Context, share: Option<&Context>, get: impl FnOnce() -> Resu
 
 // ---- surfaces ----
 /// Memory of a surface on the card
-pub struct Back { g: Rc<Group>, col: u32, deep: u32, tag: Rc<Cell<()>> }
+pub struct Back { g: Rc<Group>, col: u32, deep: u32, tag: Rc<Cell<()>>, /* a picture has been begun in it */ pub used: bool }
 impl Drop for Back { fn drop(&mut self) { if self.g.enter().is_some() { let n = [self.col, self.deep]; card().glDeleteRenderbuffers(if self.deep != 0 { 2 } else { 1 }, n.as_ptr()); } } }
 /// Without alpha a surface counts as opaque, also when colours are mixed with what is there.
 fn shade(q: &Surface) -> u32 { if q.f.alpha() { 0x8058 } else { 0x8051 } }
@@ -267,7 +270,7 @@ fn zero(c: &mut Context, s: &SurfaceRc) -> u32 {
         q.card = None;
         d.now(g.h);
         let col = memory(shade(q), q.w, q.h);
-        q.card = Some(Back { g: g.g.clone(), col, deep: if q.z || q.st { memory(0x88f0, q.w, q.h) } else { 0 }, tag: Rc::new(Cell::new(())) });
+        q.card = Some(Back { g: g.g.clone(), col, deep: if q.z || q.st { memory(0x88f0, q.w, q.h) } else { 0 }, tag: Rc::new(Cell::new(())), used: false });
     }
     let b = q.card.as_ref().unwrap();
     d.now(g.h);
@@ -422,6 +425,7 @@ pub fn swap(c: &mut Context, s: &SurfaceRc, win: bool) -> Shown {
     let (q, s_) = (surf(s), s);
     q.frames += 1;
     let f = zero(c, s);
+    q.card.as_mut().unwrap().used = false;
     let g = c.gpu.as_ref().unwrap();
     let d = card();
     d.now(g.h);
@@ -489,15 +493,21 @@ pub fn upload(c: &mut Context, f: impl FnOnce(&mut Context)) {
     d.glPixelStorei(0x0cf5, 4);
     d.plain(false, &s, b, true);
 }
-/// The texture that is bound becomes the same as another one (images of EGL).
-pub fn same(c: &mut Context, target: u32, n: u32) {
+/// A texture that an image of EGL is made of
+#[derive(Clone)]
+pub struct Of(Rc<Group>, u32);
+pub fn image(c: &Context, n: u32) -> Of { Of(c.gpu.as_ref().unwrap().g.clone(), n) }
+/// The texture that is bound becomes the same as the one of the image. False: that one belongs to contexts which have nothing in common with this one, and there is no way to it.
+pub fn same(c: &mut Context, target: u32, Of(of, n): &Of) -> bool {
+    if !c.gpu.as_ref().is_some_and(|g| Rc::ptr_eq(&g.g, of)) { return false; }
     let (k, u) = ((target == 0x8d65) as usize, c.unit);
     let t = unit(c, u)[k];
-    if t == 0 { return; }
-    { let g = c.gpu.as_ref().unwrap(); let from = g.g.same.borrow().get(&n).copied().unwrap_or(n); g.g.same.borrow_mut().insert(t, from); }
+    if t == 0 { return true; }
+    { let g = c.gpu.as_ref().unwrap(); let from = g.g.same.borrow().get(n).copied().unwrap_or(*n); g.g.same.borrow_mut().insert(t, from); }
     let d = card();
     d.now(c.gpu.as_ref().unwrap().h);
     if k == 0 { d.glBindTexture(0x0de1, truth(c, t)); }
+    true
 }
 /// The name of the texture that is bound, one for videos or a plain one
 pub fn bound(c: &mut Context, video: bool) -> u32 { let u = c.unit; unit(c, u)[video as usize] }
@@ -552,9 +562,14 @@ fn kind(c: &mut Context, a: &A) -> u64 {
     aside(c, |c| pass(c, &b))
 }
 macro_rules! kinds { ($($n:literal),*) => { [$(($n, |c: &mut Context, a: &A| kind(c, a))),*] } }
+/// The driver does not say whether something was drawn, but a window may only get another size between two pictures: so whatever draws into it says it here.
+fn begin(c: &Context) { if c.fd == 0 { if let Some(b) = c.draw.as_ref().and_then(|s| surf(s).card.as_mut()) { b.used = true; } } }
+fn fill(c: &mut Context, a: &A) -> u64 { begin(c); pass(c, a) }
+macro_rules! fills { ($($n:literal),*) => { [$(($n, |c: &mut Context, a: &A| fill(c, a))),*] } }
 /// Draw calls: units that the program looks for videos in get them for this moment.
 fn drawn(c: &mut Context, a: &A) -> u64 {
     c.draws += 1;
+    begin(c);
     // to see what everything but drawing takes: TINYDROID_GL=nodraw
     if env().4 { return 0; }
     if !c.gpu.as_ref().unwrap().video { return pass(c, a); }
@@ -687,7 +702,8 @@ fn lose(c: &mut Context, a: &A) -> u64 {
 }
 type Named = (&'static str, api::Fun);
 static KINDS: &[Named] = &kinds!["glTexParameterf", "glTexParameteri", "glTexParameterfv", "glTexParameteriv", "glGetTexParameteriv", "glGetTexParameterfv", "glGenerateMipmap", "glGetTexLevelParameteriv", "glGetTexLevelParameterfv", "glCopyTexSubImage2D"];
-static DRAWS_: &[Named] = &draws!["glDrawArrays", "glDrawElements", "glDrawRangeElements", "glDrawArraysInstanced", "glDrawElementsInstanced", "glDrawElementsBaseVertex", "glDrawRangeElementsBaseVertex", "glDrawElementsInstancedBaseVertex", "glMultiDrawArraysEXT", "glMultiDrawElementsEXT", "glDrawArraysIndirect", "glDrawElementsIndirect"];
+static DRAWS_: &[Named] = &draws!["glDrawArrays", "glDrawElements", "glDrawRangeElements", "glDrawArraysInstanced", "glDrawElementsInstanced", "glDrawElementsBaseVertex", "glDrawRangeElementsBaseVertex", "glDrawElementsInstancedBaseVertex", "glMultiDrawArraysEXT", "glMultiDrawElementsEXT", "glDrawArraysIndirect", "glDrawElementsIndirect", "glDrawArraysInstancedBaseInstanceEXT", "glDrawElementsInstancedBaseInstanceEXT", "glDrawElementsInstancedBaseVertexBaseInstanceEXT"];
+static FILLS: &[Named] = &fills!["glClear", "glClearBufferfv", "glClearBufferiv", "glClearBufferuiv", "glClearBufferfi", "glBlitFramebuffer"];
 static OBJECTS: &[Named] = &objects!["glFramebufferTexture2D", "glFramebufferTexture2DMultisampleEXT", "glFramebufferTextureLayer", "glFramebufferRenderbuffer", "glFramebufferTexture", "glFramebufferParameteri"];
 static OWN: &[Named] = &[
     ("glGetError", |c, _| { let e = std::mem::take(&mut c.err); if e != 0 { e as u64 } else { card().glGetError() as u64 } }),
@@ -756,5 +772,5 @@ static OWN: &[Named] = &[
     ("glDeleteShader", |c, a| pass(c, a)),
     ("glGetActiveUniform", |c, a| { let r = pass(c, a); if let Some(l) = c.gpu.as_ref().unwrap().g.pr.borrow().get(&a.u(0)) { if a.p(6) >= 4096 && a.n(2) > 0 { let n = unsafe { CStr::from_ptr(a.p(6) as usize as *const c_char) }.to_string_lossy(); if l.iter().any(|l| l.0 == n) { w32(a.p(5), 0, 0x8d66); } } } r }),
     ("glGetProgramiv", |c, a| { if matches!(a.u(1), 0x8741) { w32(a.p(2), 0, 0); return 0; } pass(c, a) }), ("glGetProgramBinary", |c, _| c.fail(INVALID_OPERATION)), ("glShaderBinary", |c, _| c.fail(INVALID_ENUM)), ("glProgramParameteri", |c, a| if a.u(1) == 0x8257 { 0 } else { pass(c, a) }),
-    ("glGetFixedv", |c, _| c.fail(INVALID_ENUM)), ("glClear", |c, a| pass(c, a)), ("glMaxShaderCompilerThreadsKHR", |_, _| 0),
+    ("glGetFixedv", |c, _| c.fail(INVALID_ENUM)), ("glMaxShaderCompilerThreadsKHR", |_, _| 0),
 ];

@@ -170,6 +170,6 @@ public final class Loads extends ContentProvider {
     }
     private static void done(long id) {
         Intent i = new Intent(DownloadManager.ACTION_DOWNLOAD_COMPLETE).setPackage(Pm.get().app.packageName).putExtra(DownloadManager.EXTRA_DOWNLOAD_ID, id);
-        new Handler(Looper.getMainLooper()).post(() -> { Am a = Am.get(); a.broadcastIntentWithFeature(null, null, i, null, null, 0, null, null, null, 0, null, false, false, 0); });
+        new Handler(Boot.looper).post(() -> { Am a = Am.get(); a.broadcastIntentWithFeature(null, null, i, null, null, 0, null, null, null, 0, null, false, false, 0); });
     }
 }

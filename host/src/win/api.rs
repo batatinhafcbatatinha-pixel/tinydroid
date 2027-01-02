@@ -97,6 +97,7 @@ extern "system" {
     pub fn WSAPoll(p: *mut PollFd, n: u32, ms: i32) -> i32;
     pub fn select(n: i32, r: *mut FdSet, w: *mut FdSet, e: *mut FdSet, t: *const [i32; 2]) -> i32;
     pub fn GetAddrInfoW(n: *const u16, s: *const u16, h: *const AddrInfo, o: *mut *mut AddrInfo) -> i32;
+    pub fn GetNameInfoW(a: *const SockAddr, l: i32, h: *mut u16, n: u32, s: *mut u16, m: u32, f: i32) -> i32;
     pub fn FreeAddrInfoW(a: *mut AddrInfo);
 }
 #[repr(C)] pub struct FdSet { pub n: u32, pub fd: [usize; 64] }

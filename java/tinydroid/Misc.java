@@ -48,7 +48,7 @@ public final class Misc {
             i.type = android.view.Display.TYPE_INTERNAL; i.name = "Tinydroid"; i.uniqueId = "local:0"; i.address = DisplayAddress.fromPhysicalDisplayId(0);
             i.flags = android.view.Display.FLAG_SECURE | android.view.Display.FLAG_SUPPORTS_PROTECTED_BUFFERS;
             i.rotation = d[4]; i.state = android.view.Display.STATE_ON;
-            i.supportedModes = new android.view.Display.Mode[] { new android.view.Display.Mode(1, d[d[4] & 1], d[1 - (d[4] & 1)], Setelan.hz()) };
+            i.supportedModes = new android.view.Display.Mode[] { new android.view.Display.Mode(1, d[d[4] & 1], d[1 - (d[4] & 1)], Prefs.hz()) };
             i.appVsyncOffsetNanos = 1000000; i.presentationDeadlineNanos = 1000000000 / d[3];
             return i;
         }
@@ -190,20 +190,22 @@ public final class Misc {
         static EditorInfo ei;
         static IBinder client;
         /** Somebody writes text, into a field for it or because the app has asked for a keyboard. Otherwise the keys of the computer are those of a keyboard for games. */
-        private static boolean typing, field, shown;
-        private static void typing() { boolean t = field || shown; if (t != typing) { typing = t; Sys.host("typing " + (t ? 1 : 0)); } }
+        private static boolean typing, field, shown, away;
+        private static void typing() { boolean t = (field || shown) && !away; if (t != typing) { typing = t; Sys.host("typing " + (t ? 1 : 0)); } }
+        /** The keys are for somebody else (KeyEditor), whatever the app does meanwhile, or again for whoever writes text. */
+        static void away(boolean on) { away = on; typing(); }
         public List<InputMethodInfo> getInputMethodList(int u) { return new ArrayList<>(); }
         public List<InputMethodInfo> getEnabledInputMethodList(int u) { return new ArrayList<>(); }
         public InputBindResult startInputOrWindowGainedFocus(int reason, IInputMethodClient c, IBinder w, int f, int soft, int wf, EditorInfo a, IInputContext x, int miss, int sdk) {
             // who takes no text gets keys. Views of games often say that they take some, but not that they are a field for it (2: IS_TEXT_EDITOR)
             // an input method that works on something for another field has to forget it
-            if (a != null && half) { half = false; Sys.host("typing 1"); }
+            if (a != null && half) { half = false; if (typing) Sys.host("typing 1"); }
             if (a != null) { ic = x; ei = a; field = x != null && a.inputType != 0 && (f & 2) != 0; shown &= x != null && a.inputType != 0; typing(); }
             if (c != null && client != c.asBinder()) { client = c.asBinder(); try { c.setActive(true, false); } catch (RemoteException e) { } }
             if (a == null || a.inputType == 0) Sys.host("ime 0");
             return new InputBindResult(InputBindResult.ResultCode.SUCCESS_WAITING_IME_SESSION, null, null, "tinydroid/.Ime", 1, null);
         }
-        public boolean showSoftInput(IInputMethodClient c, IBinder w, int f, ResultReceiver r) { Sys.host("ime 1"); shown = true; typing(); if (r != null) r.send(2, null); return true; }
+        public boolean showSoftInput(IInputMethodClient c, IBinder w, int f, ResultReceiver r) { if (!away) Sys.host("ime 1"); shown = true; typing(); if (r != null) r.send(2, null); return true; }
         public boolean hideSoftInput(IInputMethodClient c, IBinder w, int f, ResultReceiver r) { Sys.host("ime 0"); shown = false; typing(); if (r != null) r.send(3, null); return true; }
         static boolean commit(String s) { half = false; if (ic == null) return false; try { ic.commitText(s, 1); return true; } catch (RemoteException e) { return false; } }
         private static boolean half;
@@ -247,7 +249,7 @@ public final class Misc {
         public long getCacheQuotaBytes(String v, int uid, String p) { return 64L << 20; }
         private static long sum(File f) { if (!f.isDirectory()) return f.length(); long n = 0; File[] l = f.listFiles(); if (l != null) for (File x : l) n += sum(x); return n; }
         /** What an app takes up: counted when somebody asks. */
-        public StorageStats queryStatsForPackage(String v, String pkg, int user, String p) { StorageStats s = new StorageStats(); File d = new File("/data/user/0/" + pkg); s.dataBytes = sum(d); s.cacheBytes = sum(new File(d, "cache")); Apps.App a = Apps.find(pkg); s.codeBytes = a == null ? 0 : a.size; return s; }
+        public StorageStats queryStatsForPackage(String v, String pkg, int user, String p) { if (!Pm.get().there(pkg)) throw new ParcelableException(new PackageManager.NameNotFoundException(pkg)); StorageStats s = new StorageStats(); File d = new File("/data/user/0/" + pkg); s.dataBytes = sum(d); s.cacheBytes = sum(new File(d, "cache")); Apps.App a = Apps.find(pkg); s.codeBytes = a == null ? 0 : a.size; return s; }
         public StorageStats queryStatsForUid(String v, int uid, String p) { return queryStatsForPackage(v, Pm.get().app.packageName, 0, p); }
         public StorageStats queryStatsForUser(String v, int user, String p) { return queryStatsForUid(v, 0, p); }
         public ExternalStorageStats queryExternalStatsForUser(String v, int user, String p) { return new ExternalStorageStats(); }
@@ -293,8 +295,8 @@ public final class Misc {
         public int getProperty(int id, BatteryProperty p) { p.setLong(id == BatteryManager.BATTERY_PROPERTY_CAPACITY ? 80 : id == BatteryManager.BATTERY_PROPERTY_STATUS ? BatteryManager.BATTERY_STATUS_DISCHARGING : 0); return 0; }
     }
     public abstract static class Idle extends IDeviceIdleController.Stub {
-        public boolean isPowerSaveWhitelistApp(String p) { return Setelan.stays(p); }
-        public boolean isPowerSaveWhitelistExceptIdleApp(String p) { return Setelan.stays(p); }
+        public boolean isPowerSaveWhitelistApp(String p) { return Prefs.stays(p); }
+        public boolean isPowerSaveWhitelistExceptIdleApp(String p) { return Prefs.stays(p); }
     }
     /** Alarms are delayed messages: there is no other process to wake. */
     public abstract static class Alarm extends IAlarmManager.Stub {
@@ -307,7 +309,7 @@ public final class Misc {
             }
         }
         private final ArrayList<One> all = new ArrayList<>();
-        private final Handler h = new Handler(Looper.getMainLooper());
+        private final Handler h = new Handler(Boot.looper);
         /** One that is set again takes the place of the one before. */
         public void set(String pkg, int type, long at, long win, long every, int flags, PendingIntent op, IAlarmListener l, String tag, WorkSource ws, AlarmManager.AlarmClockInfo info) {
             One o = new One();

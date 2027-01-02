@@ -31,6 +31,7 @@ impl Adb {
         if self.c.is_empty() { if !self.buf.is_empty() { self.buf = vec![]; } return u64::MAX; }
         if self.buf.is_empty() { self.buf = vec![0; 64 << 10]; }
         let start = std::time::Instant::now();
+        let mut any = false;
         loop {
             let (mut next, mut moved) = (u64::MAX, false);
             for (s, c) in &mut self.c {
@@ -39,14 +40,16 @@ impl Adb {
                     match sock::recv(h, &mut self.buf, false) { Ok((0, _)) => c.dead = true, Ok((n, _)) => { moved = true; c.feed(m, &self.buf[..n]); if n < self.buf.len() { break; } } Err(11) => break, Err(_) => c.dead = true }
                     if c.out.len() > 64 << 10 { break; }
                 }
-                let (t, any) = c.run(m);
+                let (t, on) = c.run(m);
                 next = next.min(t);
-                moved |= any;
+                moved |= on;
                 moved |= send(h, c);
             }
             self.c.retain_mut(|c| { if c.1.dead { c.1.end(m); } !c.1.dead });
-            // a big file is many small steps: go on as long as there are any, but the device has its turns, too
-            if !moved || start.elapsed().as_millis() >= 8 || !m.vm.ext.fw.cmds.is_empty() { return if moved { 0 } else { next }; }
+            any |= moved;
+            // a big file is many small steps: go on as long as there are any, but the device has its turns, too. It has one after everything that was done here, or a command that
+            // gives it something to do would wait for its answer until something else wakes it
+            if !moved || start.elapsed().as_millis() >= 8 || !m.vm.ext.fw.cmds.is_empty() { return if any { 0 } else { next }; }
         }
     }
     /// Before the process is replaced: let commands that are done say so, end the others.

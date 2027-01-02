@@ -32,7 +32,7 @@ public final class Install extends Activity {
         if ("market".equals(s)) { String q = u.getEncodedQuery(); return Uri.parse("https://play.google.com/store/" + ("search".equals(u.getHost()) ? "search" : "apps/" + u.getHost()) + (q == null ? "" : "?" + q)); }
         return ("https".equals(s) || "http".equals(s)) && "play.google.com".equals(u.getHost()) && String.valueOf(u.getPath()).startsWith("/store") ? u : null;
     }
-    static final String PAGE = "tinydroid.halaman";
+    static final String PAGE = "tinydroid.page";
     /** Stores for free apps that take the address of an app in the Play Store and look for the same one */
     private static final String[] FREE = { "org.fdroid.fdroid", "com.looker.droidify" };
     private static Apps.App free() { for (String p : FREE) if (!p.equals(Pm.get().app.packageName)) { Apps.App a = Apps.find(p); if (a != null) return a; } return null; }
@@ -106,9 +106,9 @@ public final class Install extends Activity {
             if (s == null || s.apk == null) { session = 0; finish(); return; }
             look(s.apk);
         } else if (a.equals(Intent.ACTION_DELETE) || a.equals(Intent.ACTION_UNINSTALL_PACKAGE)) {
-            Apps.App x = Apps.find(i.getData() == null ? "" : i.getData().getSchemeSpecificPart());
+            going = i.getData() == null ? null : i.getData().getSchemeSpecificPart();
+            Apps.App x = Apps.find(going);
             if (x == null || x.system) { finish(); return; }
-            going = x.pkg;
             show(x.icon(), x.label, version(x), tr("Uninstall this app and delete its data?"), tr("Cancel"), tr("Uninstall"), () -> { setResult(RESULT_OK); String n = going; going = null; Installer.get().gone(n, true); finish(); });
         } else if (i.getData() != null) {
             busy = true;

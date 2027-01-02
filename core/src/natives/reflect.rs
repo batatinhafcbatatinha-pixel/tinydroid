@@ -226,6 +226,13 @@ fn member_set(vm: &Vm, c: ClassId, what: usize, idx: u32) -> (Option<&'static De
     for i in 0..n[what] { if rd32(d.data, p + i * 8) == idx { return (Some(d), rd32(d.data, p + i * 8 + 4)); } }
     (Some(d), 0)
 }
+/// A native method that is called without environment and class: static, plain values only, and marked for it.
+pub fn critical(vm: &Vm, m: MethodId) -> bool {
+    let x = vm.mth(m);
+    if x.access() & ACC_STATIC == 0 || vm.mshorty(m).contains(&b'L') { return false; }
+    let (Some(d), s) = member_set(vm, x.class, 1, x.didx as u32) else { return false };
+    set_items(d, s).iter().any(|i| { let mut o = *i as usize + 1; rd8(d.data, *i as usize) == 0 && d.type_desc(enc_annotation(d.data, &mut o).type_idx) == b"Ldalvik/annotation/optimization/CriticalNative;" })
+}
 fn system_annot(d: &'static Dex, set: u32, desc: &[u8]) -> Option<Annot> {
     for it in set_items(d, set) {
         let mut o = it as usize;

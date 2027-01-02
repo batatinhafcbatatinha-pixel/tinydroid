@@ -82,7 +82,7 @@ public abstract class Notes extends INotificationManager.Stub {
     private static final ArrayList<StatusBarNotification> shown = new ArrayList<>();
     static List<StatusBarNotification> shown() { synchronized (shown) { return new ArrayList<>(shown); } }
     private static int find(int id, String tag) { for (int i = 0; i < shown.size(); i++) if (shown.get(i).getId() == id && Objects.equals(shown.get(i).getTag(), tag)) return i; return -1; }
-    private static void changed() { Sys.host("notes " + shown.size()); new Handler(Looper.getMainLooper()).post(Shade::changed); }
+    private static void changed() { Sys.host("notes " + shown.size()); new Handler(Boot.looper).post(Shade::changed); }
     static void gone(StatusBarNotification s) { synchronized (shown) { if (!shown.remove(s)) return; } changed(); }
     /** From the runtime: somebody has pulled at the status bar */
     static void open(String s) { Shade.open(); }
@@ -102,7 +102,7 @@ public abstract class Notes extends INotificationManager.Stub {
             else shown.add(s);
         }
         changed();
-        if (n.getTimeoutAfter() > 0) new Handler(Looper.getMainLooper()).postDelayed(() -> gone(s), n.getTimeoutAfter());
+        if (n.getTimeoutAfter() > 0) new Handler(Boot.looper).postDelayed(() -> gone(s), n.getTimeoutAfter());
     }
     /** `all`: also one that belongs to a service in the foreground, which the app itself cannot take away */
     static void remove(String tag, int id, boolean all) { synchronized (shown) { int i = find(id, tag); if (i < 0 || !all && (shown.get(i).getNotification().flags & Notification.FLAG_FOREGROUND_SERVICE) != 0) return; shown.remove(i); } changed(); }
@@ -128,7 +128,7 @@ public abstract class Notes extends INotificationManager.Stub {
         }
         rise(b);
     }
-    private void rise(Bread b) { b.show.run(); new Handler(Looper.getMainLooper()).postDelayed(() -> over(b), b.dur == 1 ? 3500 : 2000); }
+    private void rise(Bread b) { b.show.run(); new Handler(Boot.looper).postDelayed(() -> over(b), b.dur == 1 ? 3500 : 2000); }
     private void over(Bread b) {
         Bread next = null;
         synchronized (toasts) {

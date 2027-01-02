@@ -71,7 +71,7 @@ final class Index {
     }
     synchronized void done() {
         if (--busy > 0) return;
-        if (h == null) h = new Handler(Looper.getMainLooper());
+        if (h == null) h = new Handler(Boot.looper);
         h.removeCallbacks(shut); h.postDelayed(shut, 8000);
     }
     static long number(SQLiteDatabase d, String q, String... args) { try (Cursor c = d.rawQuery(q, args)) { return c.moveToFirst() && !c.isNull(0) ? c.getLong(0) : -1; } }
